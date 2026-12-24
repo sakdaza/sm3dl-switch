@@ -3,4 +3,4 @@
 	url = https://github.com/starboard-nx/starboard-recomp.git
 [submodule "deps/starboard-ctr"]
 	path = deps/starboard-ctr
-	url = https://github.com/starboard-nx/starboard-ctr.git
+	url = https://github.com/sakdaza/starboard-ctr.git
