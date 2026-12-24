@@ -38,6 +38,22 @@ StarboardCtr::TitleCheatsProvider MakeSm3dlCheatsProvider() noexcept {
                 std::clamp(valueIndex, 0, static_cast<int>(Sm3dlCheats::kMaxReserveItem)));
         } else if (key == "cheat_invincible") {
             cfg.Invincible = (valueIndex == 1);
+        } else if (key == "cheat_max_lives") {
+            cfg.MaxLives1110 = (valueIndex == 1);
+        } else if (key == "cheat_moon_jump") {
+            cfg.MoonJump = static_cast<uint8_t>(std::clamp(valueIndex, 0, 2));
+        } else if (key == "cheat_high_jump") {
+            cfg.HighJump = static_cast<uint8_t>(std::clamp(valueIndex, 0, 3));
+        } else if (key == "cheat_low_gravity") {
+            cfg.LowGravity = static_cast<uint8_t>(std::clamp(valueIndex, 0, 2));
+        } else if (key == "cheat_hover_glide") {
+            cfg.HoverGlide = (valueIndex == 1);
+        } else if (key == "cheat_speed_boost") {
+            cfg.SpeedBoost = static_cast<uint8_t>(std::clamp(valueIndex, 0, 3));
+        } else if (key == "cheat_walk_walls") {
+            cfg.WalkThroughWalls = (valueIndex == 1);
+        } else if (key == "cheat_force_figure") {
+            cfg.ForceFigure = static_cast<uint8_t>(std::clamp(valueIndex, 0, 6));
         }
     };
     provider.ShouldUpdate = []() noexcept -> bool {

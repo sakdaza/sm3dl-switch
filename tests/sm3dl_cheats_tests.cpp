@@ -781,7 +781,7 @@ int main() {
     //    Analog movement under Controls, + 4 cheats).
     {
         const auto provider = MakeSm3dlCheatsProvider();
-        Require(provider.Rows.size() == 6U && provider.OnSettingChanged != nullptr &&
+        Require(provider.Rows.size() == 14U && provider.OnSettingChanged != nullptr &&
                 provider.ShouldUpdate != nullptr && provider.Update != nullptr &&
                 provider.HandlesPc != nullptr && provider.ExecuteHook != nullptr &&
                 provider.RepeatStarMedalEvent != nullptr &&
