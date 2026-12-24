@@ -2855,6 +2855,11 @@ class Sm3dlCheats {
     }
 
     template <typename Memory>
+    static bool WriteU32(Memory& memory, uint32_t addr, uint32_t value) noexcept {
+        return WriteS32(memory, addr, static_cast<int32_t>(value));
+    }
+
+    template <typename Memory>
     static bool WriteS32(Memory& memory, uint32_t addr, int32_t value) noexcept {
         if (!memory.IsMapped(addr, 4U)) return false;
         std::array<uint8_t, 4> bytes{};
