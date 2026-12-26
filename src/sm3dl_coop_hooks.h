@@ -1057,6 +1057,8 @@ class CoopHooks {
         mHaveLastPos = saved.HaveLastPos != 0U;
         mChargePending = saved.ChargePending != 0U;
         mSitsOut = saved.SitsOut != 0U;
+        mReviveResetGraph = false;
+        mConsecutiveReviveDeaths = 0U;
         mP2Luigi = (saved.Luigi & 1U) != 0U;
         const uint8_t savedCat = static_cast<uint8_t>((saved.Luigi >> 1U) & 3U);
         mP2CategoryAdded = savedCat <= 2U ? savedCat : 0U;
@@ -1536,6 +1538,8 @@ class CoopHooks {
         mHaveLastPos = false;
         mChargePending = false;
         mSitsOut = false;
+        mReviveResetGraph = false;
+        mConsecutiveReviveDeaths = 0U;
         mCamPaired = false;
         mCamValid = false;
         mLiveCamFovY = 0.0F;
@@ -1757,8 +1761,83 @@ class CoopHooks {
             return true;
         }
         const uint32_t state = Word(m, actor + kPlayerStateObject);
-        const uint32_t counter = state == 0U ? 0U : Word(m, state + 0x10U);
-        return counter != 0U && Word(m, counter + 0x04U) != 0U;
+        const uint32_t counter = state == 0U ? 0U : Word(m, state + kStateDeadCounter);
+        return IsAlignedPtr(counter) && Word(m, counter + kDeadCounterCount) != 0U;
+    }
+
+    template <typename Memory>
+    bool ResolveActorActionResetter(Memory& m, uint32_t actor, uint32_t* outGraph,
+                                    uint32_t* outWaitNode, uint32_t* outFlags) const noexcept {
+        if (actor == 0U) {
+            return false;
+        }
+        const uint32_t holder = Word(m, actor + kPlayerStateHolder);
+        const uint32_t state = Word(m, actor + kPlayerStateObject);
+        if (!IsAlignedPtr(holder) || !IsAlignedPtr(state)) {
+            return false;
+        }
+        const uint32_t resetter = Word(m, holder + kStateHolderActionResetter);
+        if (!IsAlignedPtr(resetter)) {
+            return false;
+        }
+        const uint32_t graph = Word(m, resetter + kActionResetterGraph);
+        const uint32_t waitNode = Word(m, resetter + kActionResetterWaitNode);
+        if (!IsAlignedPtr(graph) || !IsAlignedPtr(waitNode)) {
+            return false;
+        }
+        // Cross-check both PlayerStateHolder (+0x48) and PlayerStateObject (+0x08)
+        // hold the exact same PlayerActionGraph* before touching guest state.
+        if (Word(m, holder + kStateHolderActionGraph) != graph ||
+            Word(m, state + kStateActionGraph) != graph) {
+            return false;
+        }
+        if (outGraph != nullptr) {
+            *outGraph = graph;
+        }
+        if (outWaitNode != nullptr) {
+            *outWaitNode = waitNode;
+        }
+        if (outFlags != nullptr) {
+            *outFlags = Word(m, resetter + kActionResetterFlags);
+        }
+        return true;
+    }
+
+    template <typename Memory>
+    bool HasPendingActionGraphReset(Memory& m, uint32_t actor) const noexcept {
+        uint32_t graph = 0U;
+        uint32_t waitNode = 0U;
+        if (!ResolveActorActionResetter(m, actor, &graph, &waitNode, nullptr)) {
+            return false;
+        }
+        return Word(m, graph + kActionGraphNextNode) == waitNode;
+    }
+
+    // Mirror Nintendo's PlayerActionResetter::reset (0x001B8A68 EU): queue
+    // mGraph->mNextNode = mWaitNode so SM3DL's own PlayerActionGraph::moveNextNode
+    // (0x00257790 EU) cleanly runs currentAction->teardown() (re-enabling hit-sensors
+    // disabled by PlayerActionDieOver / PlayerActionDieFallDown), switches back to the
+    // initial Wait node, runs Wait::setup(), and re-arms all outgoing edges.
+    template <typename Memory>
+    bool ResetActorActionGraphToWait(Memory& m, uint32_t actor) const noexcept {
+        uint32_t graph = 0U;
+        uint32_t waitNode = 0U;
+        uint32_t flagObj = 0U;
+        if (!ResolveActorActionResetter(m, actor, &graph, &waitNode, &flagObj)) {
+            return false;
+        }
+        if (Word(m, graph + kActionGraphCurrentNode) != waitNode) {
+            if (!m.Write32(graph + kActionGraphNextNode, waitNode)) {
+                return false;
+            }
+        }
+        if (IsAlignedPtr(flagObj)) {
+            uint32_t word = 0U;
+            if (Read(m, flagObj + 0x04U, &word)) {
+                (void)m.Write32(flagObj + 0x04U, (word & 0xFF000000U) | 0x00010001U);
+            }
+        }
+        return true;
     }
 
     template <typename Memory>
@@ -2203,18 +2282,10 @@ class CoopHooks {
             }
             case kTickAfterDead:
                 if (mTick.Returned(r) != 0U) {
-                    if (mChargePending) {
-                        mChargePending = false;
-                        mSitsOut = true;
-                        ++mStats.SatOut;
-                    } else {
-                        ++mStats.DeadSeen;
-                        mDied = true;
-                    }
-                    mWantBubble = true;
-                    mPendingBubbleReason = BubbleReason::Death;
-                    return HideIfWanted(r, m);
+                    return HandleP2DeadDetected(r, m);
                 }
+                mReviveResetGraph = false;
+                mConsecutiveReviveDeaths = 0U;
                 if (mChargePending || mP1ChargePending) {
                     mChargePending = false;
                     mP1ChargePending = false;
@@ -2285,17 +2356,32 @@ class CoopHooks {
                     mReviveTargetValid = false;
                 }
                 if (targetActor != 0U) {
-                    // Clear LiveActor no-collide byte (+0x56) and miss dead counter ([state+0x10]+4).
+                    // Clear LiveActor no-collide byte (+0x56), stale bind sensor (+0x8C),
+                    // miss dead counter ([state+0x10]+4), and PlayerTrigger bitmask, then
+                    // reset PlayerActionGraph back to its initial Wait node so Lava / Poison /
+                    // Crush PlayerActionDieOver states cleanly tear down and never trap P2.
                     uint32_t ncWord = 0U;
                     if (Read(m, targetActor + (kActorNoCollideFlag & ~3U), &ncWord)) {
                         const uint32_t shift = 8U * (kActorNoCollideFlag & 3U);
                         (void)m.Write32(targetActor + (kActorNoCollideFlag & ~3U),
                                         ncWord & ~(0xFFU << shift));
                     }
+                    (void)m.Write32(targetActor + kPlayerBindRecvSensor, 0U);
                     if (const uint32_t st = Word(m, targetActor + kPlayerStateObject); st != 0U) {
-                        if (const uint32_t ctr = Word(m, st + 0x10U); ctr != 0U) {
-                            (void)m.Write32(ctr + 0x04U, 0U);
+                        if (const uint32_t ctr = Word(m, st + kStateDeadCounter); IsAlignedPtr(ctr)) {
+                            (void)m.Write32(ctr + kDeadCounterCount, 0U);
                         }
+                    }
+                    if (const uint32_t holder = Word(m, targetActor + kPlayerStateHolder);
+                        IsAlignedPtr(holder)) {
+                        if (const uint32_t trig = Word(m, holder + kStateHolderTrigger);
+                            IsAlignedPtr(trig)) {
+                            (void)m.Write32(trig, 0U);
+                        }
+                    }
+                    const bool graphReset = ResetActorActionGraphToWait(m, targetActor);
+                    if (targetActor == mP2) {
+                        mReviveResetGraph = graphReset;
                     }
                     if (mBuild->ColliderResetPc != 0U) {
                         const uint32_t collider = Word(m, targetActor + kActorCollider);
@@ -3913,10 +3999,44 @@ class CoopHooks {
     }
 
     template <typename Memory>
+    uint32_t HandleP2DeadDetected(uint32_t* r, Memory& m) noexcept {
+        if (mChargePending) {
+            if (mReviveResetGraph && mConsecutiveReviveDeaths < 2U) {
+                ++mConsecutiveReviveDeaths;
+                mReviveResetGraph = false;
+                ++mStats.DeadSeen;
+                mDied = true;
+                RequestShrinkToMini(m, mP2);
+            } else {
+                mChargePending = false;
+                mSitsOut = true;
+                ++mStats.SatOut;
+            }
+        } else {
+            ++mStats.DeadSeen;
+            mDied = true;
+            RequestShrinkToMini(m, mP2);
+        }
+        mWantBubble = true;
+        mPendingBubbleReason = BubbleReason::Death;
+        return HideIfWanted(r, m);
+    }
+
+    template <typename Memory>
     uint32_t CheckP2Dead(uint32_t* r, Memory& m) noexcept {
         const uint32_t state = Word(m, mP2 + kPlayerStateObject);
         if (state == 0U) {
             return HideIfWanted(r, m);
+        }
+        // Catch PlayerActionDieOver (World 5 Castle Lava, Poison, Crush) and
+        // PlayerActionDieFallDown on Frame 1 via mDeadCounter ([state+0x10]+0x04)
+        // instead of waiting 91 frames (3.0s) for PlayerStateObject::isDead() (> 90).
+        // Skip while a queued PlayerActionGraph reset to Wait is awaiting P2::movement().
+        if (!HasPendingActionGraphReset(m, mP2)) {
+            const uint32_t ctr = Word(m, state + kStateDeadCounter);
+            if (IsAlignedPtr(ctr) && Word(m, ctr + kDeadCounterCount) > 0U) {
+                return HandleP2DeadDetected(r, m);
+            }
         }
         const uint32_t a[] = {state};
         return Call(mTick, r, Virtual(m, state, kStateIsDeadSlot), kTickAfterDead, a);
@@ -6791,6 +6911,8 @@ class CoopHooks {
     bool mHaveLastPos = false;
     bool mChargePending = false;
     bool mSitsOut = false;
+    bool mReviveResetGraph = false;
+    uint8_t mConsecutiveReviveDeaths = 0U;
     sc::Vec3 mLastPos{};
     World mP1World{};
 

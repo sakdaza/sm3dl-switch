@@ -527,6 +527,7 @@ class Guest {
     }
 
     void Def(uint32_t pc, std::function<uint32_t()> fn) { mFns[pc] = std::move(fn); }
+    std::function<uint32_t()> GetDef(uint32_t pc) const { return mFns.at(pc); }
 
   private:
 
@@ -6667,6 +6668,233 @@ void TestBubbleCenteringAndPopGbaTemp9And10(const co::CoopBuild& b) {
     }
 }
 
+void TestWorld5CastleLavaActionGraphRecovery(const co::CoopBuild& b) {
+    co::HookConfig cfg = ModelConfig();
+    cfg.ReviveGraceSteps = 4U;
+    cfg.ReviveInvulnSteps = 60U;
+    Rig r(b, cfg);
+    Guest& g = r.G;
+    g.AliveClearsDeath = false; // Real SM3DL: LiveActor::makeActorAlive does NOT exit PlayerActionDieOver!
+    g.CreateCourse();
+    g.Frame();
+
+    const uint32_t p1 = g.P1;
+    const uint32_t p2 = r.H.Player2();
+
+    // Wire a full SM3DL PlayerStateHolder (+0x48 graph, +0x88 resetter, +0x20 trigger,
+    // +0x38 noDamage, +0x40 figureDirector) and PlayerStateObject (+0x08 graph, +0x10 mDeadCounter)
+    // for P2, simulating real SM3DL PlayerActionGraph::moveNextNode (0x257790 EU) and
+    // mDeadCounter::update (0x182040 EU).
+    const uint32_t holder = g.SceneAlloc(0xA0U);
+    const uint32_t trig = g.SceneAlloc(0x08U);
+    const uint32_t nd = g.SceneAlloc(0x10U);
+    const uint32_t figDir = g.SceneAlloc(0x20U);
+    const uint32_t graph = g.SceneAlloc(0x10U);
+    const uint32_t resetter = g.SceneAlloc(0x10U);
+    const uint32_t flagObj = g.SceneAlloc(0x10U);
+    const uint32_t waitNode = g.SceneAlloc(0x14U);
+    const uint32_t dieOverNode = g.SceneAlloc(0x14U);
+    const uint32_t state = g.M.W(p2 + co::kPlayerStateObject);
+    const uint32_t counter = g.M.W(state + co::kStateDeadCounter);
+
+    g.M.S(p2 + co::kPlayerStateHolder, holder);
+    g.M.S(holder + co::kStateHolderTrigger, trig);
+    g.M.S(holder + co::kStateHolderNoDamage, nd);
+    g.M.S(holder + co::kStateHolderFigureDirector, figDir);
+    g.M.S(holder + co::kStateHolderActionGraph, graph);
+    g.M.S(holder + co::kStateHolderActionResetter, resetter);
+    g.M.S(resetter + co::kActionResetterGraph, graph);
+    g.M.S(resetter + co::kActionResetterWaitNode, waitNode);
+    g.M.S(resetter + co::kActionResetterFlags, flagObj);
+    g.M.S(flagObj + 0x04U, 0xAB010001U);
+    g.M.S(graph + co::kActionGraphCurrentNode, waitNode);
+    g.M.S(graph + co::kActionGraphNextNode, 0U);
+    g.M.S(state + co::kStateActionGraph, graph);
+    g.M.S(counter + 0x00U, graph);
+    g.M.S(counter + co::kDeadCounterCount, 0U);
+    g.M.S(figDir, 2U); // Fire Luigi
+
+    uint32_t dieTeardownCalls = 0U;
+    uint32_t waitSetupCalls = 0U;
+    uint32_t colliderResets = 0U;
+    bool hitSensorsEnabled = true;
+    bool lavaTouchPending = false;
+    uint32_t p2MoveRuns = 0U;
+
+    const auto origMove = g.GetDef(b.PlayerMovement.Original);
+    g.Def(b.PlayerMovement.Original, [&]() -> uint32_t {
+        const uint32_t self = g.Cpu[0];
+        const uint32_t ret = origMove();
+        if (self == p2 && !g.Dead(p2)) {
+            ++p2MoveRuns;
+            // PlayerFigureDirector::update (silent shrink on death).
+            const uint32_t chg = g.M.W(figDir + co::kFigureChangeTypeOffset);
+            if ((chg & 0xFFU) != 0U) {
+                g.M.S(figDir, g.M.W(figDir + co::kFigureNextOffset));
+                g.M.S(figDir + co::kFigureChangeTypeOffset, chg & ~0xFFU);
+            }
+            // PlayerActionGraph::moveNextNode (0x257790 EU).
+            bool transitioned = false;
+            const uint32_t next = g.M.W(graph + co::kActionGraphNextNode);
+            if (next != 0U) {
+                const uint32_t cur = g.M.W(graph + co::kActionGraphCurrentNode);
+                if (cur == dieOverNode) {
+                    ++dieTeardownCalls;
+                    hitSensorsEnabled = true; // DieTypeA::teardown re-enables hit sensors!
+                }
+                g.M.S(graph + co::kActionGraphCurrentNode, next);
+                g.M.S(graph + co::kActionGraphNextNode, 0U);
+                if (next == waitNode) {
+                    ++waitSetupCalls;
+                }
+                transitioned = true;
+            }
+            // PlayerActionGraph::checkConditions (0x181454 EU): KCL Lava FloorCode 2 -> DieOver!
+            if (!transitioned && lavaTouchPending &&
+                g.M.W(graph + co::kActionGraphCurrentNode) != dieOverNode) {
+                lavaTouchPending = false;
+                g.M.S(graph + co::kActionGraphCurrentNode, dieOverNode);
+                hitSensorsEnabled = false; // DieTypeA::setup disables hit sensors!
+                g.M.S(flagObj + 0x04U, 0xAB000100U); // simulate altered flags
+                g.M.S(trig, 1U);
+                g.M.S(p2 + co::kPlayerBindRecvSensor, 0x12345678U);
+            }
+            // mDeadCounter::update (0x182040 EU): increments iff current action is DieOver/DieFallDown.
+            if (g.M.W(graph + co::kActionGraphCurrentNode) == dieOverNode) {
+                g.M.S(counter + co::kDeadCounterCount, g.M.W(counter + co::kDeadCounterCount) + 1U);
+            } else {
+                g.M.S(counter + co::kDeadCounterCount, 0U);
+            }
+        }
+        return ret;
+    });
+    g.Def(kFnIsDead, [&] {
+        const uint32_t st = g.Cpu[0];
+        const uint32_t ctr = g.M.W(st + co::kStateDeadCounter);
+        return (ctr != 0U && g.M.W(ctr + co::kDeadCounterCount) > 90U) ? 1U : 0U;
+    });
+    if (b.ColliderResetPc != 0U) {
+        g.Def(b.ColliderResetPc, [&] {
+            ++colliderResets;
+            return 0U;
+        });
+    }
+
+    // 1. World 5 Castle Lava death (KCL FloorCode 2 -> PlayerActionDieOver):
+    //    - Frame 1 detection via mDeadCounter (NOT 91-frame freeze in lava!)
+    //    - Fire Luigi shrinks to Small Luigi and enters Death Bubble
+    //    - Pop-out schedules mGraph->mNextNode = waitNode, resets flagObj (+4=1,+5=0,+6=1),
+    //      clears mDeadCounter, PlayerTrigger, and bindRecvSensor, resets Collider
+    //    - P2's movement frame runs DieOver::teardown() (re-enabling hit sensors!) + Wait::setup()
+    //    - Next tick charges 1 life (5 -> 4), SitsOut == 0, P2 alive and controllable!
+    g.SetLives(5);
+    lavaTouchPending = true;
+    g.Frame(); // P2 touches lava -> DieOver, mDeadCounter = 1
+    CHECK(g.M.W(graph + co::kActionGraphCurrentNode) == dieOverNode && !hitSensorsEnabled);
+    CHECK(g.M.W(counter + co::kDeadCounterCount) == 1U);
+
+    g.Frame(); // Frame 1 catch -> immediate Death Bubble (NO 91-frame wait!)
+    CHECK(r.H.State() == co::P2State::Hidden && g.Dead(p2));
+    CHECK(r.H.CurrentBubbleReason() == co::BubbleReason::Death);
+    CHECK(r.H.Stats().DeadSeen == 1U && r.H.Stats().SatOut == 0U && !r.H.HudSnapshot().SitsOut);
+    CHECK(g.M.W(figDir + co::kFigureNextOffset) == co::kFigureMini);
+
+    g.Frames(35);
+    r.H.SetPort1({0x1U, 0.0F, 0.0F});
+    g.Frame(); // Pop out! kTickAfterAlive schedules reset; P2::movement() runs moveNextNode same frame!
+    r.H.SetPort1({});
+    CHECK(!g.Dead(p2) && r.H.State() == co::P2State::Active && r.H.Stats().Revived == 1U);
+    CHECK(g.M.W(graph + co::kActionGraphCurrentNode) == waitNode);
+    CHECK(g.M.W(graph + co::kActionGraphNextNode) == 0U);
+    CHECK(dieTeardownCalls == 1U && waitSetupCalls == 1U && hitSensorsEnabled);
+    CHECK(g.M.W(flagObj + 0x04U) == 0xAB010001U); // upper byte preserved, +4=1,+5=0,+6=1
+    CHECK(g.M.W(trig) == 0U && g.M.W(p2 + co::kPlayerBindRecvSensor) == 0U);
+    CHECK(g.M.W(counter + co::kDeadCounterCount) == 0U);
+    CHECK(g.M.W(figDir) == co::kFigureMini);
+    CHECK(g.M.W(nd + co::kNoDamageTimerOffset) == cfg.ReviveInvulnSteps);
+    CHECK(b.ColliderResetPc == 0U || colliderResets == 1U);
+
+    g.Frame(); // Next tick: alive, charges 1 life (5 -> 4), NEVER sets mSitsOut!
+    CHECK(!g.Dead(p2) && r.H.State() == co::P2State::Active);
+    CHECK(g.Lives() == 4 && r.H.Stats().LivesCharged == 1U);
+    CHECK(r.H.Stats().SatOut == 0U && !r.H.HudSnapshot().SitsOut);
+
+    // 2. Repeated World 5 Castle Lava deaths (5 more times, down to lives == 1):
+    //    P2 must recover every single time, never sit out, never drop below 1 life!
+    for (int d = 0; d < 5; ++d) {
+        lavaTouchPending = true;
+        g.Frame(); // touch lava
+        g.Frame(); // bubble immediately
+        CHECK(r.H.State() == co::P2State::Hidden && g.Dead(p2));
+        g.Frames(35);
+        r.H.SetPort1({0x1U, 0.0F, 0.0F});
+        g.Frame();
+        r.H.SetPort1({});
+        CHECK(!g.Dead(p2) && r.H.State() == co::P2State::Active);
+        CHECK(g.M.W(graph + co::kActionGraphCurrentNode) == waitNode && hitSensorsEnabled);
+        g.Frame();
+        CHECK(!g.Dead(p2) && r.H.State() == co::P2State::Active);
+        CHECK(r.H.Stats().SatOut == 0U && !r.H.HudSnapshot().SitsOut);
+    }
+    CHECK(g.Lives() == 1 && r.H.Stats().LivesCharged == 4U && r.H.Stats().DeadSeen == 6U);
+    CHECK(dieTeardownCalls == 6U && waitSetupCalls == 6U);
+
+    // 3. Pending graph reset race guard: if P2::movement() does NOT execute on the pop-out
+    //    frame (mGraph->mNextNode == waitNode still queued), HasPendingActionGraphReset prevents
+    //    false re-death on the following tick, then P2::movement() consumes it cleanly!
+    g.SetLives(3);
+    lavaTouchPending = true;
+    g.Frame(); // touch lava -> DieOver, mDeadCounter = 1
+    g.Frame(); // bubble
+    CHECK(r.H.State() == co::P2State::Hidden);
+    g.Frames(35);
+    g.Paused.insert(p2); // skip P2::movement() on pop-out frame!
+    r.H.SetPort1({0x1U, 0.0F, 0.0F});
+    g.Frame();
+    r.H.SetPort1({});
+    CHECK(!g.Dead(p2) && r.H.State() == co::P2State::Active);
+    CHECK(g.M.W(graph + co::kActionGraphCurrentNode) == dieOverNode);
+    CHECK(g.M.W(graph + co::kActionGraphNextNode) == waitNode); // still queued!
+    g.Paused.erase(p2);
+    g.Frame(); // Tick sees pending reset (no false death/SitsOut!), then P2::movement() consumes it!
+    CHECK(!g.Dead(p2) && r.H.State() == co::P2State::Active);
+    CHECK(g.M.W(graph + co::kActionGraphCurrentNode) == waitNode && hitSensorsEnabled);
+    CHECK(g.M.W(graph + co::kActionGraphNextNode) == 0U);
+    CHECK(g.Lives() == 2 && r.H.Stats().SatOut == 0U && !r.H.HudSnapshot().SitsOut);
+
+    // 4. msgId == 57 (isMsgPlayerBindEnd) is NOT a damage message: must pass through cleanly
+    //    to PlayerActor::receiveMsg so releasing from Poles/Pipes/Doors/Ropes never breaks!
+    const uint32_t recvSensor = g.SceneAlloc(0x30U);
+    const uint32_t bodyName = g.SceneAlloc(8U);
+    g.M.S(bodyName, 0x79646F42U); // "Body"
+    g.M.S(recvSensor, bodyName);
+    g.M.S(recvSensor + 4U, 1U);
+    g.M.S(nd + co::kNoDamageTimerOffset, 0U); // vulnerable Small P2
+    const uint32_t deadBefore57 = r.H.Stats().DeadSeen;
+    uint32_t regs57[16]{};
+    regs57[0] = p2;
+    regs57[1] = 57U;
+    regs57[2] = 0U;
+    regs57[3] = recvSensor;
+    regs57[14] = 0x00100500U;
+    uint32_t nextPc57 = 0U;
+    CHECK(r.H.ExecuteHook(r.H.Pc(co::CoopHooks::kV5Receive), regs57, g.M, &nextPc57));
+    CHECK(nextPc57 == b.PlayerReceiveMsg.Original); // NOT absorbed!
+    CHECK(r.H.Stats().DeadSeen == deadBefore57 && r.H.State() == co::P2State::Active);
+    // Exit scope entered for P2's receiveMsg.
+    uint32_t postRegs57[16]{};
+    uint32_t resume57 = 0U;
+    CHECK(r.H.ExecuteHook(r.H.Pc(co::CoopHooks::kScopePost), postRegs57, g.M, &resume57));
+    CHECK(resume57 == 0x00100500U);
+
+    // 5. P1 native death (when P1 is alone / last life) is never falsely intercepted!
+    const uint32_t p1State = g.M.W(p1 + co::kPlayerStateObject);
+    const uint32_t p1Ctr = g.M.W(p1State + co::kStateDeadCounter);
+    g.M.S(p1Ctr + co::kDeadCounterCount, 1U); // P1 enters Lava / DieOver
+    g.Frame();
+    CHECK(!r.H.Player1Bubbled() && !g.Dead(p1) && Clean(g));
+}
+
 void TestRealCodeBinParity() {
     const char* dirEnv = std::getenv("SM3DL_TEST_CODE_DIR");
     if (dirEnv == nullptr || dirEnv[0] == '\0') {
@@ -6868,6 +7096,8 @@ int main() {
         {"GBAtemp #7 voice pitch isolation across Small/Super co-op", TestVoicePitchIsolationGbaTemp7},
         {"GBAtemp #9/#10 bubble entry centering, steady anchor, and drop pop",
          TestBubbleCenteringAndPopGbaTemp9And10},
+        {"World 5 Castle Lava / PlayerActionDieOver action-graph recovery",
+         TestWorld5CastleLavaActionGraphRecovery},
     };
     for (const co::CoopBuild& build : co::kCoopBuilds) {
         for (const Case& c : cases) {
