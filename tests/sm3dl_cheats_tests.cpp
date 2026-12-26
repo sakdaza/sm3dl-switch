@@ -2532,6 +2532,17 @@ int main() {
                 SelectSm3dlRomFsPreloadBudgetBytes(3189ULL << 20, 3159ULL << 20) ==
                     kSm3dlRomFsPreloadBudgetFullBytes,
                 "SelectSm3dlRomFsPreloadBudgetBytes must honor Applet/Lean/Medium/Full thresholds");
+        Require(SelectSm3dlSyncBootPreloadBudgetBytes(440ULL << 20, 380ULL << 20) ==
+                    kSm3dlRomFsPreloadBudgetAppletBytes &&
+                SelectSm3dlSyncBootPreloadBudgetBytes(1024ULL << 20, 1024ULL << 20) ==
+                    kSm3dlRomFsPreloadBudgetLeanBytes &&
+                SelectSm3dlSyncBootPreloadBudgetBytes(3285ULL << 20, 1536ULL << 20) ==
+                    kSm3dlRomFsSyncBootPreloadCapBytes &&
+                SelectSm3dlSyncBootPreloadBudgetBytes(3189ULL << 20, 3159ULL << 20) ==
+                    kSm3dlRomFsSyncBootPreloadCapBytes &&
+                SelectSm3dlSyncBootPreloadBudgetBytes(0U, 0U) ==
+                    kSm3dlRomFsSyncBootPreloadCapBytes,
+                "SelectSm3dlSyncBootPreloadBudgetBytes must cap mount-time sync preload at <= 24 MiB");
 
         // Zero budget, null callbacks, and partial read failure handling.
         {
@@ -2665,6 +2676,135 @@ int main() {
             for (size_t i = 1U; i < tierCtx.ReadOffsets.size(); ++i) {
                 Require(tierCtx.ReadOffsets[i - 1U] < tierCtx.ReadOffsets[i],
                         "Full-tier preload must sweep RomFS in strictly ascending byte-offset order");
+            }
+
+            // 14b-2. PlanSm3dlBootRomFsWarmRangesWithBudget: metadata-only async background warm
+            //        (zero ReadRange calls, *outSyncPrefixBytes == 0, Stage 3 priority before
+            //        Stage 4, strictly ascending offset sweeps per stage, zero Stage 1+2 dupes).
+            StarboardCtr::TitleRomFsReader noReadTierReader = tierReader;
+            noReadTierReader.ReadRange = nullptr;
+            const auto hasRangeOffset = [](const std::vector<StarboardCtr::TitleRomFsWarmRange>& rs,
+                                           uint64_t off, uint64_t sz) {
+                for (const auto& r : rs) {
+                    if (r.AbsoluteOffset == off && r.Size == sz) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            std::vector<StarboardCtr::TitleRomFsWarmRange> warmRanges;
+            uint64_t syncPrefix = 999U;
+            const auto appletWarm = PlanSm3dlBootRomFsWarmRangesWithBudget(
+                noReadTierReader, warmRanges, &syncPrefix,
+                kSm3dlRomFsPreloadBudgetAppletBytes, kSm3dlRomFsPreloadBudgetAppletBytes);
+            Require(warmRanges.empty() && syncPrefix == 0U && appletWarm.TotalRanges == 0U &&
+                    appletWarm.AsyncBudgetBytes == 0U,
+                    "Applet 16 MiB tier must emit 0 async warm ranges");
+
+            syncPrefix = 999U;
+            const auto leanWarm = PlanSm3dlBootRomFsWarmRangesWithBudget(
+                noReadTierReader, warmRanges, &syncPrefix,
+                kSm3dlRomFsPreloadBudgetLeanBytes, kSm3dlRomFsSyncBootPreloadCapBytes);
+            Require(warmRanges.empty() && syncPrefix == 0U && leanWarm.TotalRanges == 0U &&
+                    leanWarm.AsyncBudgetBytes == 0U,
+                    "Lean 24 MiB tier must emit 0 async warm ranges");
+
+            syncPrefix = 999U;
+            const auto medWarm = PlanSm3dlBootRomFsWarmRangesWithBudget(
+                noReadTierReader, warmRanges, &syncPrefix,
+                kSm3dlRomFsPreloadBudgetMediumBytes, kSm3dlRomFsSyncBootPreloadCapBytes);
+            Require(syncPrefix == 0U &&
+                    medWarm.AsyncBudgetBytes ==
+                        (kSm3dlRomFsPreloadBudgetMediumBytes - kSm3dlRomFsSyncBootPreloadCapBytes) &&
+                    medWarm.TotalBytes <= medWarm.AsyncBudgetBytes &&
+                    medWarm.Stage3Ranges > 0U &&
+                    hasRangeOffset(warmRanges, 0x06000U, 256U * 1024U) &&
+                    hasRangeOffset(warmRanges, 0x07000U, 512U * 1024U) &&
+                    hasRangeOffset(warmRanges, 0x08000U, 256U * 1024U) &&
+                    hasRangeOffset(warmRanges, 0x03000U, 4U) &&
+                    !hasRangeOffset(warmRanges, 0x01000U, 4U) &&
+                    !hasRangeOffset(warmRanges, 0x04000U, 256U * 1024U) &&
+                    !hasRangeOffset(warmRanges, 0x0A000U, 15U * 1024U * 1024U) &&
+                    !hasRangeOffset(warmRanges, 0x09000U, 1900U * 1024U) &&
+                    !hasRangeOffset(warmRanges, 0x0C000U, 64U * 1024U),
+                    "Medium 48 MiB async warm must prioritize Stage 3 within 24 MiB async budget and skip Stage 1+2 / BGM");
+
+            syncPrefix = 999U;
+            const auto fullWarm = PlanSm3dlBootRomFsWarmRangesWithBudget(
+                noReadTierReader, warmRanges, &syncPrefix,
+                kSm3dlRomFsPreloadBudgetFullBytes, kSm3dlRomFsSyncBootPreloadCapBytes);
+            Require(syncPrefix == 0U &&
+                    fullWarm.AsyncBudgetBytes ==
+                        (kSm3dlRomFsPreloadBudgetFullBytes - kSm3dlRomFsSyncBootPreloadCapBytes) &&
+                    fullWarm.TotalBytes <= fullWarm.AsyncBudgetBytes &&
+                    fullWarm.Stage3Ranges > 0U && fullWarm.Stage4Ranges == 1U &&
+                    warmRanges.size() == fullWarm.Stage3Ranges + fullWarm.Stage4Ranges &&
+                    warmRanges.back().AbsoluteOffset == 0x09000U &&
+                    warmRanges.back().Size == 1900U * 1024U &&
+                    hasRangeOffset(warmRanges, 0x0B000U, 64U * 1024U) &&
+                    !hasRangeOffset(warmRanges, 0x0C000U, 64U * 1024U),
+                    "Full 128 MiB async warm must emit Stage 3 before Stage 4 (MiscZebra) and keep looping BGM streamed");
+            for (size_t i = 1U; i < fullWarm.Stage3Ranges; ++i) {
+                Require(warmRanges[i - 1U].AbsoluteOffset < warmRanges[i].AbsoluteOffset,
+                        "Stage 3 async warm ranges must be sorted strictly ascending by base RomFS offset");
+            }
+            for (size_t i = fullWarm.Stage3Ranges + 1U; i < warmRanges.size(); ++i) {
+                Require(warmRanges[i - 1U].AbsoluteOffset < warmRanges[i].AbsoluteOffset,
+                        "Stage 4 async warm ranges must be sorted strictly ascending by base RomFS offset");
+            }
+
+            // Simulate CtrLayeredRomFs::BuildWithWarmPlan: mask out Stage 1+2 files already
+            // converted to MemoryBuffer by BuildSm3dlBootVirtualRomFsFiles, and confirm
+            // PlanSm3dlBootRomFsWarmRangesWithBudget produces the exact same warm range list.
+            struct MaskedTierCtx {
+                FakeRomCtx* Base = nullptr;
+                std::unordered_set<std::string> MaskedPaths;
+            } maskedCtx{&tierCtx, {}};
+            for (const auto& vf : leanOut) {
+                maskedCtx.MaskedPaths.insert(vf.Path);
+            }
+            StarboardCtr::TitleRomFsReader maskedReader = noReadTierReader;
+            maskedReader.Context = &maskedCtx;
+            maskedReader.LocateFile = [](void* raw, std::string_view path,
+                                         uint64_t* outOff, uint64_t* outSz) -> bool {
+                auto* m = static_cast<MaskedTierCtx*>(raw);
+                while (!path.empty() && path.front() == '/') path.remove_prefix(1U);
+                std::string key(path);
+                if (m->MaskedPaths.contains(key)) {
+                    return false;
+                }
+                const auto it = m->Base->Files.find(key);
+                if (it == m->Base->Files.end()) return false;
+                *outOff = it->second.Offset;
+                *outSz = it->second.Bytes.size();
+                return true;
+            };
+            maskedReader.ListFiles = [](void* raw, std::string_view dirPrefix,
+                                        std::vector<std::string>& outPaths) {
+                auto* m = static_cast<MaskedTierCtx*>(raw);
+                for (const auto& [k, f] : m->Base->Files) {
+                    (void)f;
+                    const std::string full = "/" + k;
+                    if (dirPrefix.empty() || full.rfind(dirPrefix, 0U) == 0U) {
+                        outPaths.push_back(full);
+                    }
+                }
+            };
+            std::vector<StarboardCtr::TitleRomFsWarmRange> maskedWarmRanges;
+            uint64_t maskedSyncPrefix = 999U;
+            const auto maskedFullWarm = PlanSm3dlBootRomFsWarmRangesWithBudget(
+                maskedReader, maskedWarmRanges, &maskedSyncPrefix,
+                kSm3dlRomFsPreloadBudgetFullBytes, kSm3dlRomFsSyncBootPreloadCapBytes);
+            Require(maskedSyncPrefix == 0U &&
+                    maskedFullWarm.TotalRanges == fullWarm.TotalRanges &&
+                    maskedFullWarm.TotalBytes == fullWarm.TotalBytes &&
+                    maskedWarmRanges.size() == warmRanges.size(),
+                    "Masked CtrLayeredRomFs post-virtual warm plan must match standalone warm plan");
+            for (size_t i = 0U; i < warmRanges.size(); ++i) {
+                Require(maskedWarmRanges[i].AbsoluteOffset == warmRanges[i].AbsoluteOffset &&
+                        maskedWarmRanges[i].Size == warmRanges[i].Size,
+                        "Masked and standalone warm range plans must be bit-identical");
             }
         }
 
@@ -2900,6 +3040,100 @@ int main() {
                     }
                     prevLoaded = st.FilesLoaded;
                     prevBytes = st.BytesLoaded;
+                }
+
+                // Verify two-phase fast boot (<= 24 MiB sync + async PlanBootRomFsWarmRanges)
+                // on real romfs.bin: zero ReadRange calls in warm planner, zero sync/async overlap,
+                // Full tier covers 100% of all non-stream files within 24 MiB sync + 104 MiB async.
+                {
+                    std::vector<StarboardCtr::TitleVirtualRomFsFile> syncOut;
+                    realIdx.ReadOffsets.clear();
+                    realIdx.VerifyRealBytes = false;
+                    const auto syncSt = BuildSm3dlBootVirtualRomFsFilesWithBudget(
+                        realReader, syncOut, kSm3dlRomFsSyncBootPreloadCapBytes);
+                    Require(syncSt.FilesLoaded == 222U &&
+                            syncSt.BytesLoaded <= kSm3dlRomFsSyncBootPreloadCapBytes &&
+                            syncSt.FilesFailedRead == 0U,
+                            "Real romfs.bin sync boot phase must stay strictly <= 24 MiB (222 files)");
+
+                    std::unordered_set<uint64_t> syncOffsets;
+                    std::unordered_set<std::string> syncPaths;
+                    for (const auto& vf : syncOut) {
+                        syncPaths.insert(vf.Path);
+                        const auto it = realIdx.Extents.find(vf.Path);
+                        if (it != realIdx.Extents.end()) {
+                            syncOffsets.insert(it->second.first);
+                        }
+                    }
+
+                    struct RealMaskedCtx {
+                        RealRomFsIndex* Base = nullptr;
+                        const std::unordered_set<std::string>* SyncPaths = nullptr;
+                    } realMasked{&realIdx, &syncPaths};
+                    StarboardCtr::TitleRomFsReader realWarmReader{};
+                    realWarmReader.Context = &realMasked;
+                    realWarmReader.LocateFile = [](void* raw, std::string_view path,
+                                                   uint64_t* outOff, uint64_t* outSz) -> bool {
+                        auto* ctx = static_cast<RealMaskedCtx*>(raw);
+                        while (!path.empty() && path.front() == '/') path.remove_prefix(1U);
+                        std::string key(path);
+                        if (ctx->SyncPaths->contains(key)) {
+                            return false;
+                        }
+                        const auto it = ctx->Base->Extents.find(key);
+                        if (it == ctx->Base->Extents.end()) return false;
+                        if (outOff != nullptr) *outOff = it->second.first;
+                        if (outSz != nullptr) *outSz = it->second.second;
+                        return true;
+                    };
+                    realWarmReader.ReadRange = nullptr;
+                    realWarmReader.ListFiles = [](void* raw, std::string_view dirPrefix,
+                                                  std::vector<std::string>& outPaths) {
+                        auto* ctx = static_cast<RealMaskedCtx*>(raw);
+                        for (const auto& [path, ext] : ctx->Base->Extents) {
+                            (void)ext;
+                            std::string full = "/" + path;
+                            if (dirPrefix.empty() || full.starts_with(dirPrefix)) {
+                                outPaths.push_back(std::move(full));
+                            }
+                        }
+                    };
+
+                    std::vector<StarboardCtr::TitleRomFsWarmRange> fullWarmRanges;
+                    uint64_t fullSyncPrefix = 999U;
+                    const auto fullWarmSt = PlanSm3dlBootRomFsWarmRangesWithBudget(
+                        realWarmReader, fullWarmRanges, &fullSyncPrefix,
+                        kSm3dlRomFsPreloadBudgetFullBytes, kSm3dlRomFsSyncBootPreloadCapBytes);
+                    std::printf(
+                        "SM3DL_REAL_ROMFS_WARM[Full]: stage3=%zu(%.3f MiB) stage4=%zu(%.3f MiB) "
+                        "async=%.3f/%.0f MiB skipped=%zu\n",
+                        fullWarmSt.Stage3Ranges,
+                        static_cast<double>(fullWarmSt.Stage3Bytes) / (1024.0 * 1024.0),
+                        fullWarmSt.Stage4Ranges,
+                        static_cast<double>(fullWarmSt.Stage4Bytes) / (1024.0 * 1024.0),
+                        static_cast<double>(fullWarmSt.TotalBytes) / (1024.0 * 1024.0),
+                        static_cast<double>(fullWarmSt.AsyncBudgetBytes) / (1024.0 * 1024.0),
+                        fullWarmSt.FilesSkippedBudget);
+                    Require(fullSyncPrefix == 0U &&
+                            fullWarmSt.TotalBytes <= fullWarmSt.AsyncBudgetBytes &&
+                            syncSt.BytesLoaded + fullWarmSt.TotalBytes <= kSm3dlRomFsPreloadBudgetFullBytes &&
+                            fullWarmSt.Stage3Ranges > 0U && fullWarmSt.Stage4Ranges > 0U &&
+                            fullWarmSt.FilesSkippedBudget == 0U,
+                            "Real romfs.bin Full two-phase plan must fit 100% of Stage 3+4 in 104 MiB async budget");
+                    for (const auto& r : fullWarmRanges) {
+                        Require(!syncOffsets.contains(r.AbsoluteOffset),
+                                "Async warm ranges must never duplicate sync-preloaded RomFS files");
+                    }
+                    for (size_t i = 1U; i < fullWarmSt.Stage3Ranges; ++i) {
+                        Require(fullWarmRanges[i - 1U].AbsoluteOffset < fullWarmRanges[i].AbsoluteOffset,
+                                "Real romfs.bin Stage 3 async warm ranges must be sorted ascending");
+                    }
+                    for (size_t i = fullWarmSt.Stage3Ranges + 1U; i < fullWarmRanges.size(); ++i) {
+                        Require(fullWarmRanges[i - 1U].AbsoluteOffset < fullWarmRanges[i].AbsoluteOffset,
+                                "Real romfs.bin Stage 4 async warm ranges must be sorted ascending");
+                    }
+                    Require(syncSt.FilesLoaded + fullWarmSt.TotalRanges == totalNonStreamFiles + 13U,
+                            "Real romfs.bin sync + async warm must cover 100% of non-stream archives plus 13 short streams");
                 }
             }
         }

@@ -1,23 +1,33 @@
 #pragma once
 
-// RAM-tiered virtual RomFS boot preload for Super Mario 3D Land.
+// RAM-tiered virtual RomFS boot preload + non-blocking background warm planner
+// for Super Mario 3D Land.
 //
-// Reads SM3DL's hot non-streaming RomFS archives (RedPepperSound.bcsar,
-// SystemData, EffectData, LocalizedData, LayoutData, StageData, Mario/Luigi
-// character & animation archives, core enemies/bosses/Bowser/Thwomp/castle
-// objects, and short boot/menu/jingle streams) sequentially once at RomFS
-// mount time (sorted by ascending base RomFS byte offset for minimal Switch
-// microSD seeks) into CtrLayeredRomFs static memory extents so cold boot,
-// World Map transitions, stage entry, Co-op Luigi spawns, and 5-Castle /
-// Bowser (KoopaSecondStage) gameplay hit RAM with zero microSD fs_bg_ms stalls.
+// Two-phase zero-regression boot architecture:
+//   Phase 1 (synchronous mount-time, overlapped on romFsSetupThread):
+//     BuildSm3dlBootVirtualRomFsFiles caps mount-time payload reads at <= 24 MiB
+//     (16 MiB Applet / 24 MiB Lean, Medium, Full: the exact proven 222-file
+//     ~22.67 MiB set covering RedPepperSound.bcsar, SystemData, EffectData,
+//     LocalizedData, LayoutData, TitleStage, World Map stage defs, Mario base/
+//     powerups/animations, and boot/menu/course-in jingles), read sequentially
+//     in one ascending-offset sweep while renderer, shaders, and audio init run
+//     in parallel.
+//   Phase 2 (non-blocking background warm via PlanBootRomFsWarmRanges):
+//     Pure metadata-only planning (zero payload reads on the boot critical path)
+//     for Medium (48 MiB total -> +24 MiB async) and Full (128 MiB total ->
+//     +104 MiB async) Switch sessions. Emits priority Stage 3 ranges first
+//     (Co-op Luigi models, Mini/Koopa animations, all 418 StageData/*.szs,
+//     60/60 5-Castle / Bowser KoopaSecondStage objects, Thwomp/bosses/core
+//     enemies/blocks/items, and 7 short goal/castle jingles) followed by Stage 4
+//     (all remaining non-stream ObjectData/SystemData/EffectData archives, so
+//     100% of all 1,683 non-stream archives plus 13 short streams ~125.2 MiB
+//     reside in RAM with zero duplication while large looping BGM .bcstm tracks
+//     remain streamed). CtrRomFsWarmWorker streams these ranges in preemptible
+//     128 KiB chunks into the shared CtrRomFsBlockCache during Title/FileSelect.
 //
 // Budget tiers scale automatically with effective Switch heap capacity via
 // Fast::Deko3d::MemoryPolicy::EffectiveRamBytes so constrained Album applet
-// sessions (~380-440 MiB heap) and 1.5 GiB emulator heaps never OOM while full
-// Switch Title-Override sessions (~3.2 GiB heap) keep ALL 1,683 non-stream
-// RomFS archives (~122.12 MiB) plus 13 short boot/jingle streams (~3.08 MiB)
-// resident in RAM from frame 0 while leaving large looping BGM .bcstm tracks
-// streamed.
+// sessions (~380-440 MiB heap) and 1.5 GiB emulator heaps never OOM.
 //
 // Pre-override savestates remain 100% compatible across all RAM tiers because
 // every preloaded file preserves its exact unmodified base RomFS VirtualSize
@@ -66,6 +76,11 @@ inline constexpr uint64_t kSm3dlRomFsPreloadBudgetLeanBytes   = 24ULL * 1024ULL 
 inline constexpr uint64_t kSm3dlRomFsPreloadBudgetMediumBytes = 48ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kSm3dlRomFsPreloadBudgetFullBytes   = 128ULL * 1024ULL * 1024ULL;
 
+// Synchronous mount-time preload cap (<= 24 MiB) so cold boot stays fast while
+// remaining Medium (48 MiB) / Full (128 MiB) RomFS archives warm asynchronously
+// via TitleHooks::PlanBootRomFsWarmRanges.
+inline constexpr uint64_t kSm3dlRomFsSyncBootPreloadCapBytes  = kSm3dlRomFsPreloadBudgetLeanBytes;
+
 // Single-file safety caps and legacy Lean cap alias.
 inline constexpr uint64_t kSm3dlBootPreloadMaxFileBytes          = 2ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kSm3dlBootPreloadMaxSoundArchiveBytes  = 16ULL * 1024ULL * 1024ULL;
@@ -89,6 +104,15 @@ inline constexpr uint64_t kSm3dlBootPreloadMaxTotalBytes         = kSm3dlRomFsPr
     return kSm3dlRomFsPreloadBudgetLeanBytes;
 }
 
+[[nodiscard]] constexpr uint64_t SelectSm3dlSyncBootPreloadBudgetBytes(
+    uint64_t processTotalBytes, uint64_t heapCapacityBytes) noexcept {
+    const uint64_t total =
+        SelectSm3dlRomFsPreloadBudgetBytes(processTotalBytes, heapCapacityBytes);
+    return total < kSm3dlRomFsSyncBootPreloadCapBytes
+               ? total
+               : kSm3dlRomFsSyncBootPreloadCapBytes;
+}
+
 [[nodiscard]] inline uint64_t QuerySm3dlRomFsPreloadBudgetBytes() noexcept {
 #if defined(__SWITCH__)
     return SelectSm3dlRomFsPreloadBudgetBytes(
@@ -96,6 +120,16 @@ inline constexpr uint64_t kSm3dlBootPreloadMaxTotalBytes         = kSm3dlRomFsPr
         Fast::Deko3d::MemoryPolicy::QueryHeapCapacityBytes());
 #else
     return SelectSm3dlRomFsPreloadBudgetBytes(0U, 0U);
+#endif
+}
+
+[[nodiscard]] inline uint64_t QuerySm3dlSyncBootPreloadBudgetBytes() noexcept {
+#if defined(__SWITCH__)
+    return SelectSm3dlSyncBootPreloadBudgetBytes(
+        Fast::Deko3d::MemoryPolicy::QueryProcessTotalBytes(),
+        Fast::Deko3d::MemoryPolicy::QueryHeapCapacityBytes());
+#else
+    return SelectSm3dlSyncBootPreloadBudgetBytes(0U, 0U);
 #endif
 }
 
@@ -466,7 +500,16 @@ static_assert(
             kSm3dlRomFsPreloadBudgetMediumBytes &&
         SelectSm3dlRomFsPreloadBudgetBytes(3189ULL << 20, 3159ULL << 20) ==
             kSm3dlRomFsPreloadBudgetFullBytes &&
-        SelectSm3dlRomFsPreloadBudgetBytes(0U, 0U) == kSm3dlRomFsPreloadBudgetLeanBytes,
+        SelectSm3dlRomFsPreloadBudgetBytes(0U, 0U) == kSm3dlRomFsPreloadBudgetLeanBytes &&
+        SelectSm3dlSyncBootPreloadBudgetBytes(440ULL << 20, 380ULL << 20) ==
+            kSm3dlRomFsPreloadBudgetAppletBytes &&
+        SelectSm3dlSyncBootPreloadBudgetBytes(1024ULL << 20, 1024ULL << 20) ==
+            kSm3dlRomFsPreloadBudgetLeanBytes &&
+        SelectSm3dlSyncBootPreloadBudgetBytes(3285ULL << 20, 1536ULL << 20) ==
+            kSm3dlRomFsSyncBootPreloadCapBytes &&
+        SelectSm3dlSyncBootPreloadBudgetBytes(3189ULL << 20, 3159ULL << 20) ==
+            kSm3dlRomFsSyncBootPreloadCapBytes &&
+        SelectSm3dlSyncBootPreloadBudgetBytes(0U, 0U) == kSm3dlRomFsSyncBootPreloadCapBytes,
     "SM3DL boot RomFS preload budgets must scale cleanly across Switch RAM tiers");
 
 struct Sm3dlRomFsPreloadStats {
@@ -477,28 +520,35 @@ struct Sm3dlRomFsPreloadStats {
     size_t FilesFailedRead = 0U;
 };
 
-inline Sm3dlRomFsPreloadStats BuildSm3dlBootVirtualRomFsFilesWithBudget(
+struct Sm3dlRomFsWarmPlanStats {
+    size_t Stage3Ranges = 0U;
+    uint64_t Stage3Bytes = 0U;
+    size_t Stage4Ranges = 0U;
+    uint64_t Stage4Bytes = 0U;
+    size_t TotalRanges = 0U;
+    uint64_t TotalBytes = 0U;
+    uint64_t AsyncBudgetBytes = 0U;
+    uint64_t TotalBudgetBytes = 0U;
+    uint64_t SyncBudgetBytes = 0U;
+    size_t FilesSkippedBudget = 0U;
+};
+
+namespace boot_romfs_detail {
+
+struct PlannedRomFsExtent {
+    std::string Path;
+    uint64_t Offset = 0U;
+    uint64_t Size = 0U;
+};
+
+template <typename EmitFn>
+inline void VisitSyncBootCatalog(
     const StarboardCtr::TitleRomFsReader& reader,
-    std::vector<StarboardCtr::TitleVirtualRomFsFile>& outFiles,
-    uint64_t budgetBytes = QuerySm3dlRomFsPreloadBudgetBytes()) {
-    Sm3dlRomFsPreloadStats stats{};
-    stats.BudgetBytes = budgetBytes;
-    if (reader.LocateFile == nullptr || reader.ReadRange == nullptr || budgetBytes == 0U) {
-        return stats;
-    }
-
-    struct PendingRead {
-        std::string Path;
-        uint64_t Offset = 0U;
-        uint64_t Size = 0U;
-    };
-
-    std::vector<PendingRead> pending;
-    pending.reserve(budgetBytes > kSm3dlRomFsPreloadBudgetLeanBytes ? 1728U : 256U);
-    std::unordered_set<std::string> seen;
-    seen.reserve(budgetBytes > kSm3dlRomFsPreloadBudgetLeanBytes ? 2048U : 384U);
-    uint64_t plannedBytes = 0U;
-
+    std::unordered_set<std::string>& seen,
+    uint64_t budgetBytes,
+    uint64_t& plannedBytes,
+    size_t& filesSkippedBudget,
+    EmitFn&& onAccepted) {
     const auto enqueuePath = [&](std::string_view rawPath, uint64_t maxSingleBytes) {
         while (!rawPath.empty() && rawPath.front() == '/') {
             rawPath.remove_prefix(1U);
@@ -519,12 +569,12 @@ inline Sm3dlRomFsPreloadStats BuildSm3dlBootVirtualRomFsFilesWithBudget(
             return;
         }
         if (fileSize > budgetBytes || plannedBytes > budgetBytes - fileSize) {
-            ++stats.FilesSkippedBudget;
+            ++filesSkippedBudget;
             return;
         }
         seen.insert(key);
         plannedBytes += fileSize;
-        pending.push_back(PendingRead{std::move(key), absOffset, fileSize});
+        onAccepted(PlannedRomFsExtent{std::move(key), absOffset, fileSize});
     };
 
     const auto enqueueDir = [&](std::string_view dirPrefix, uint64_t maxSingleBytes,
@@ -571,59 +621,148 @@ inline Sm3dlRomFsPreloadStats BuildSm3dlBootVirtualRomFsFilesWithBudget(
     for (std::string_view path : kSm3dlBootPreloadCommonGameplayPaths) {
         enqueuePath(path, kSm3dlBootPreloadMaxFileBytes);
     }
+}
 
-    // Stage 3 & 4 (Medium 48 MiB+ / Full 128 MiB):
-    // Keep Lean (<= 24 MiB) strictly scoped to the proven 22.67 MiB boot/common set.
-    if (budgetBytes > kSm3dlRomFsPreloadBudgetLeanBytes) {
-        // Stage 3a: Co-op Luigi models/silhouettes + Mini Mario / Bowser demo animations.
-        for (std::string_view path : kSm3dlCoopAndAnimRomFsPaths) {
-            enqueuePath(path, kSm3dlBootPreloadMaxFileBytes);
+template <typename EmitStage3Fn, typename EmitStage4Fn>
+inline void VisitExtendedRomFsCatalog(
+    const StarboardCtr::TitleRomFsReader& reader,
+    std::unordered_set<std::string>& seen,
+    uint64_t budgetBytes,
+    uint64_t& plannedBytes,
+    size_t& filesSkippedBudget,
+    EmitStage3Fn&& onStage3,
+    EmitStage4Fn&& onStage4) {
+    const auto enqueuePath = [&](std::string_view rawPath, uint64_t maxSingleBytes,
+                                 bool isStage3) {
+        while (!rawPath.empty() && rawPath.front() == '/') {
+            rawPath.remove_prefix(1U);
         }
-        // Stage 3b: All 418 StageData/*.szs stage definitions (~2.11 MiB total).
-        enqueueDir("/StageData/", kSm3dlBootPreloadMaxFileBytes);
+        if (rawPath.empty()) {
+            return;
+        }
+        std::string key(rawPath);
+        if (seen.find(key) != seen.end()) {
+            return;
+        }
+        uint64_t absOffset = 0U;
+        uint64_t fileSize = 0U;
+        if (!reader.LocateFile(reader.Context, key, &absOffset, &fileSize)) {
+            return;
+        }
+        if (fileSize == 0U || fileSize > maxSingleBytes) {
+            return;
+        }
+        if (fileSize > budgetBytes || plannedBytes > budgetBytes - fileSize) {
+            ++filesSkippedBudget;
+            return;
+        }
+        seen.insert(key);
+        plannedBytes += fileSize;
+        PlannedRomFsExtent extent{std::move(key), absOffset, fileSize};
+        if (isStage3) {
+            onStage3(std::move(extent));
+        } else {
+            onStage4(std::move(extent));
+        }
+    };
 
-        // List /ObjectData/ once and reuse the sorted catalog for Stage 3c and Stage 4.
-        std::vector<std::string> allObjects;
-        if (reader.ListFiles != nullptr) {
-            reader.ListFiles(reader.Context, "/ObjectData/", allObjects);
-            std::sort(allObjects.begin(), allObjects.end());
+    const auto enqueueDir = [&](std::string_view dirPrefix, uint64_t maxSingleBytes,
+                                bool isStage3) {
+        if (reader.ListFiles == nullptr) {
+            return;
         }
-        // Stage 3c: Priority 5-Castle / Bowser (KoopaSecondStage), bosses, Thwomps,
-        // common enemies/blocks/items/warps/lifts, and early stages.
-        for (std::string_view objPrefix : kSm3dlHotObjectPrefixes) {
-            const std::string_view relPrefix =
-                (!objPrefix.empty() && objPrefix.front() == '/') ? objPrefix.substr(1U) : objPrefix;
-            for (const std::string& path : allObjects) {
-                const std::string_view sv(path);
-                if (sv.starts_with(objPrefix) || sv.starts_with(relPrefix)) {
-                    enqueuePath(sv, kSm3dlBootPreloadMaxFileBytes);
-                }
+        std::vector<std::string> listed;
+        reader.ListFiles(reader.Context, dirPrefix, listed);
+        std::sort(listed.begin(), listed.end());
+        for (const std::string& path : listed) {
+            enqueuePath(path, maxSingleBytes, isStage3);
+        }
+    };
+
+    // Stage 3a: Co-op Luigi models/silhouettes + Mini Mario / Bowser demo animations.
+    for (std::string_view path : kSm3dlCoopAndAnimRomFsPaths) {
+        enqueuePath(path, kSm3dlBootPreloadMaxFileBytes, /*isStage3=*/true);
+    }
+    // Stage 3b: All 418 StageData/*.szs stage definitions (~2.11 MiB total).
+    enqueueDir("/StageData/", kSm3dlBootPreloadMaxFileBytes, /*isStage3=*/true);
+
+    // List /ObjectData/ once and reuse the sorted catalog for Stage 3c and Stage 4.
+    std::vector<std::string> allObjects;
+    if (reader.ListFiles != nullptr) {
+        reader.ListFiles(reader.Context, "/ObjectData/", allObjects);
+        std::sort(allObjects.begin(), allObjects.end());
+    }
+    // Stage 3c: Priority 5-Castle / Bowser (KoopaSecondStage), bosses, Thwomps,
+    // common enemies/blocks/items/warps/lifts, and early stages.
+    for (std::string_view objPrefix : kSm3dlHotObjectPrefixes) {
+        const std::string_view relPrefix =
+            (!objPrefix.empty() && objPrefix.front() == '/') ? objPrefix.substr(1U) : objPrefix;
+        for (const std::string& path : allObjects) {
+            const std::string_view sv(path);
+            if (sv.starts_with(objPrefix) || sv.starts_with(relPrefix)) {
+                enqueuePath(sv, kSm3dlBootPreloadMaxFileBytes, /*isStage3=*/true);
             }
         }
-        // Stage 3d: Short non-looping goal fanfare / gift / castle-entry streams
-        // (large looping BGM .bcstm tracks stay streamed).
-        for (std::string_view path : kSm3dlExtraJingleStreamPaths) {
-            enqueuePath(path, kSm3dlBootPreloadMaxFileBytes);
-        }
-        // Stage 4 (Full 128 MiB Switch Title-Override): all remaining non-stream
-        // ObjectData, SystemData, and EffectData archives (100% of all 1,683
-        // non-stream files fit under 128 MiB).
-        for (const std::string& path : allObjects) {
-            enqueuePath(path, kSm3dlBootPreloadMaxFileBytes);
-        }
-        enqueueDir("/SystemData/", kSm3dlBootPreloadMaxFileBytes);
-        enqueueDir("/EffectData/", kSm3dlBootPreloadMaxFileBytes);
+    }
+    // Stage 3d: Short non-looping goal fanfare / gift / castle-entry streams
+    // (large looping BGM .bcstm tracks stay streamed).
+    for (std::string_view path : kSm3dlExtraJingleStreamPaths) {
+        enqueuePath(path, kSm3dlBootPreloadMaxFileBytes, /*isStage3=*/true);
+    }
+    // Stage 4 (Full 128 MiB Switch Title-Override): all remaining non-stream
+    // ObjectData, SystemData, and EffectData archives (100% of all 1,683
+    // non-stream files fit under 128 MiB).
+    for (const std::string& path : allObjects) {
+        enqueuePath(path, kSm3dlBootPreloadMaxFileBytes, /*isStage3=*/false);
+    }
+    enqueueDir("/SystemData/", kSm3dlBootPreloadMaxFileBytes, /*isStage3=*/false);
+    enqueueDir("/EffectData/", kSm3dlBootPreloadMaxFileBytes, /*isStage3=*/false);
+}
+
+} // namespace boot_romfs_detail
+
+inline Sm3dlRomFsPreloadStats BuildSm3dlBootVirtualRomFsFilesWithBudget(
+    const StarboardCtr::TitleRomFsReader& reader,
+    std::vector<StarboardCtr::TitleVirtualRomFsFile>& outFiles,
+    uint64_t budgetBytes = QuerySm3dlSyncBootPreloadBudgetBytes()) {
+    Sm3dlRomFsPreloadStats stats{};
+    stats.BudgetBytes = budgetBytes;
+    if (reader.LocateFile == nullptr || reader.ReadRange == nullptr || budgetBytes == 0U) {
+        return stats;
+    }
+
+    std::vector<boot_romfs_detail::PlannedRomFsExtent> pending;
+    pending.reserve(budgetBytes > kSm3dlRomFsPreloadBudgetLeanBytes ? 1728U : 256U);
+    std::unordered_set<std::string> seen;
+    seen.reserve(budgetBytes > kSm3dlRomFsPreloadBudgetLeanBytes ? 2048U : 384U);
+    uint64_t plannedBytes = 0U;
+
+    const auto pushExtent = [&](boot_romfs_detail::PlannedRomFsExtent extent) {
+        pending.push_back(std::move(extent));
+    };
+
+    boot_romfs_detail::VisitSyncBootCatalog(
+        reader, seen, budgetBytes, plannedBytes, stats.FilesSkippedBudget, pushExtent);
+
+    // Stage 3 & 4 when an explicit budget > 24 MiB is requested (tests / callers).
+    // Shipping boot calls BuildSm3dlBootVirtualRomFsFiles capped at <= 24 MiB and
+    // streams Stage 3 & 4 asynchronously via PlanSm3dlBootRomFsWarmRanges.
+    if (budgetBytes > kSm3dlRomFsPreloadBudgetLeanBytes) {
+        boot_romfs_detail::VisitExtendedRomFsCatalog(
+            reader, seen, budgetBytes, plannedBytes, stats.FilesSkippedBudget,
+            pushExtent, pushExtent);
     }
 
     // Sort by base RomFS byte offset so Switch microSD reads execute in one
     // forward sequential sweep with minimal seeks.
     std::sort(pending.begin(), pending.end(),
-              [](const PendingRead& a, const PendingRead& b) noexcept {
+              [](const boot_romfs_detail::PlannedRomFsExtent& a,
+                 const boot_romfs_detail::PlannedRomFsExtent& b) noexcept {
                   return a.Offset < b.Offset;
               });
 
     outFiles.reserve(outFiles.size() + pending.size());
-    for (const PendingRead& item : pending) {
+    for (const auto& item : pending) {
         std::vector<uint8_t> bytes(static_cast<size_t>(item.Size));
         if (!reader.ReadRange(reader.Context, item.Offset, bytes)) {
             ++stats.FilesFailedRead;
@@ -644,10 +783,11 @@ inline Sm3dlRomFsPreloadStats BuildSm3dlBootVirtualRomFsFilesWithBudget(
 inline void BuildSm3dlBootVirtualRomFsFiles(
     const StarboardCtr::TitleRomFsReader& reader,
     std::vector<StarboardCtr::TitleVirtualRomFsFile>& outFiles) {
-    const auto stats = BuildSm3dlBootVirtualRomFsFilesWithBudget(reader, outFiles);
+    const auto stats = BuildSm3dlBootVirtualRomFsFilesWithBudget(
+        reader, outFiles, QuerySm3dlSyncBootPreloadBudgetBytes());
     std::fprintf(
         stderr,
-        "SM3DL_BOOT_ROMFS files=%zu bytes=%llu (%.2f MiB) budget=%llu (%.0f MiB) "
+        "SM3DL_BOOT_ROMFS files=%zu bytes=%llu (%.2f MiB) sync_budget=%llu (%.0f MiB) "
         "skipped_budget=%zu failed=%zu\n",
         stats.FilesLoaded,
         static_cast<unsigned long long>(stats.BytesLoaded),
@@ -656,6 +796,109 @@ inline void BuildSm3dlBootVirtualRomFsFiles(
         static_cast<double>(stats.BudgetBytes) / (1024.0 * 1024.0),
         stats.FilesSkippedBudget,
         stats.FilesFailedRead);
+}
+
+// Metadata-only planner for TitleHooks::PlanBootRomFsWarmRanges.
+// Never invokes reader.ReadRange: collects priority-ordered Stage 3 (sorted
+// ascending by base RomFS byte offset) followed by Stage 4 (sorted ascending)
+// for Medium (48 MiB total -> 24 MiB async) and Full (128 MiB total -> 104 MiB
+// async) Switch tiers while leaving *outSyncPrefixBytes = 0 because Stage 1+2
+// (<= 24 MiB) is already preloaded on romFsSetupThread by
+// BuildSm3dlBootVirtualRomFsFiles.
+inline Sm3dlRomFsWarmPlanStats PlanSm3dlBootRomFsWarmRangesWithBudget(
+    const StarboardCtr::TitleRomFsReader& reader,
+    std::vector<StarboardCtr::TitleRomFsWarmRange>& outRanges,
+    uint64_t* outSyncPrefixBytes,
+    uint64_t totalBudgetBytes = QuerySm3dlRomFsPreloadBudgetBytes(),
+    uint64_t syncBudgetBytes = QuerySm3dlSyncBootPreloadBudgetBytes()) {
+    outRanges.clear();
+    if (outSyncPrefixBytes != nullptr) {
+        *outSyncPrefixBytes = 0U;
+    }
+
+    const uint64_t cappedSync =
+        syncBudgetBytes < totalBudgetBytes ? syncBudgetBytes : totalBudgetBytes;
+    const uint64_t asyncBudget = totalBudgetBytes - cappedSync;
+
+    Sm3dlRomFsWarmPlanStats stats{};
+    stats.TotalBudgetBytes = totalBudgetBytes;
+    stats.SyncBudgetBytes = cappedSync;
+    stats.AsyncBudgetBytes = asyncBudget;
+    if (reader.LocateFile == nullptr || asyncBudget == 0U) {
+        return stats;
+    }
+
+    std::unordered_set<std::string> seen;
+    seen.reserve(2048U);
+
+    // Mark Stage 1+2 sync boot files in `seen` so standalone callers on an
+    // unmodified TitleRomFsReader never duplicate files already owned by
+    // BuildSm3dlBootVirtualRomFsFiles (inside CtrLayeredRomFs::BuildWithWarmPlan,
+    // LocateFile also skips MemoryBuffer entries automatically).
+    uint64_t syncSeenBytes = 0U;
+    size_t syncSkippedUnused = 0U;
+    boot_romfs_detail::VisitSyncBootCatalog(
+        reader, seen, cappedSync, syncSeenBytes, syncSkippedUnused,
+        [](boot_romfs_detail::PlannedRomFsExtent&&) noexcept {});
+
+    std::vector<boot_romfs_detail::PlannedRomFsExtent> stage3Pending;
+    std::vector<boot_romfs_detail::PlannedRomFsExtent> stage4Pending;
+    stage3Pending.reserve(768U);
+    stage4Pending.reserve(1024U);
+    uint64_t asyncPlannedBytes = 0U;
+
+    boot_romfs_detail::VisitExtendedRomFsCatalog(
+        reader, seen, asyncBudget, asyncPlannedBytes, stats.FilesSkippedBudget,
+        [&](boot_romfs_detail::PlannedRomFsExtent extent) {
+            stats.Stage3Bytes += extent.Size;
+            stage3Pending.push_back(std::move(extent));
+        },
+        [&](boot_romfs_detail::PlannedRomFsExtent extent) {
+            stats.Stage4Bytes += extent.Size;
+            stage4Pending.push_back(std::move(extent));
+        });
+
+    const auto byAscendingOffset =
+        [](const boot_romfs_detail::PlannedRomFsExtent& a,
+           const boot_romfs_detail::PlannedRomFsExtent& b) noexcept {
+            return a.Offset < b.Offset;
+        };
+    std::sort(stage3Pending.begin(), stage3Pending.end(), byAscendingOffset);
+    std::sort(stage4Pending.begin(), stage4Pending.end(), byAscendingOffset);
+
+    outRanges.reserve(stage3Pending.size() + stage4Pending.size());
+    for (const auto& item : stage3Pending) {
+        outRanges.push_back(StarboardCtr::TitleRomFsWarmRange{item.Offset, item.Size});
+    }
+    for (const auto& item : stage4Pending) {
+        outRanges.push_back(StarboardCtr::TitleRomFsWarmRange{item.Offset, item.Size});
+    }
+
+    stats.Stage3Ranges = stage3Pending.size();
+    stats.Stage4Ranges = stage4Pending.size();
+    stats.TotalRanges = outRanges.size();
+    stats.TotalBytes = stats.Stage3Bytes + stats.Stage4Bytes;
+    return stats;
+}
+
+inline void PlanSm3dlBootRomFsWarmRanges(
+    const StarboardCtr::TitleRomFsReader& reader,
+    std::vector<StarboardCtr::TitleRomFsWarmRange>& outRanges,
+    uint64_t* outSyncPrefixBytes) {
+    const auto stats = PlanSm3dlBootRomFsWarmRangesWithBudget(
+        reader, outRanges, outSyncPrefixBytes);
+    std::fprintf(
+        stderr,
+        "SM3DL_BOOT_ROMFS_PLAN stage3=%zu(%.2f MiB) stage4=%zu(%.2f MiB) "
+        "async=%.2f/%.0f MiB total_budget=%.0f MiB skipped_budget=%zu\n",
+        stats.Stage3Ranges,
+        static_cast<double>(stats.Stage3Bytes) / (1024.0 * 1024.0),
+        stats.Stage4Ranges,
+        static_cast<double>(stats.Stage4Bytes) / (1024.0 * 1024.0),
+        static_cast<double>(stats.TotalBytes) / (1024.0 * 1024.0),
+        static_cast<double>(stats.AsyncBudgetBytes) / (1024.0 * 1024.0),
+        static_cast<double>(stats.TotalBudgetBytes) / (1024.0 * 1024.0),
+        stats.FilesSkippedBudget);
 }
 
 } // namespace Sm3dlSwitch

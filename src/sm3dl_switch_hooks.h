@@ -553,6 +553,7 @@ static_assert([]() constexpr {
     hooks.DefaultIntroCounterScale = 0.80F;
     hooks.BootPrewarmTextures = kSm3dlBootPrewarmTextures;
     hooks.BuildVirtualRomFsFiles = &BuildSm3dlBootVirtualRomFsFiles;
+    hooks.PlanBootRomFsWarmRanges = &PlanSm3dlBootRomFsWarmRanges;
     hooks.DefaultConfigFiles = kSm3dlDefaultConfigFiles;
     return hooks;
 }
