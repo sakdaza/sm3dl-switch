@@ -217,7 +217,7 @@ static_assert([]() constexpr {
 // upgraders receive SM3DL's calibrated defaults without overwriting user edits.
 // Must match kit/config-defaults/{deko3d_aniso,fxaa,post_ao,post_grade,post_tune}.
 inline constexpr std::array<StarboardCtr::TitleDefaultConfigFile, 5> kSm3dlDefaultConfigFiles{{
-    {"deko3d_aniso", "4\n"},
+    {"deko3d_aniso", "8\n"},
     {"fxaa", "1\n"},
     {"post_ao", "0\n"},
     {"post_grade", "1\n"},
@@ -554,6 +554,7 @@ static_assert([]() constexpr {
     hooks.BootPrewarmTextures = kSm3dlBootPrewarmTextures;
     hooks.BuildVirtualRomFsFiles = &BuildSm3dlBootVirtualRomFsFiles;
     hooks.PlanBootRomFsWarmRanges = &PlanSm3dlBootRomFsWarmRanges;
+    hooks.GpuScaleForceLargeUnreplaced2d = true;
     hooks.DefaultConfigFiles = kSm3dlDefaultConfigFiles;
     return hooks;
 }

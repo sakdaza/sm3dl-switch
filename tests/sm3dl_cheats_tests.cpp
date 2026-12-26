@@ -3235,11 +3235,16 @@ int main() {
     // 16b. GitHub #106 graphics defaults & one-time safe OTA migration + GitHub #107c
     //      non-gameplay/cutscene stage name classification.
     {
-        // Verify kSm3dlDefaultConfigFiles matches calibrated fxaa=1 and v2 post_tune.
+        // Verify kSm3dlDefaultConfigFiles matches calibrated aniso=8, fxaa=1, and v2 post_tune.
+        bool sawAniso = false;
         bool sawFxaa = false;
         bool sawPostTune = false;
         for (const auto& file : kSm3dlDefaultConfigFiles) {
-            if (file.Filename == "fxaa") {
+            if (file.Filename == "deko3d_aniso") {
+                sawAniso = true;
+                Require(file.Contents == "8\n",
+                        "kSm3dlDefaultConfigFiles must default deko3d_aniso to 8");
+            } else if (file.Filename == "fxaa") {
                 sawFxaa = true;
                 Require(file.Contents == "1\n",
                         "kSm3dlDefaultConfigFiles must default fxaa to 1");
@@ -3251,8 +3256,8 @@ int main() {
                         "kSm3dlDefaultConfigFiles must ship calibrated cas=0.20 + edgeaa=0.85 post_tune");
             }
         }
-        Require(sawFxaa && sawPostTune,
-                "kSm3dlDefaultConfigFiles must include both fxaa and post_tune");
+        Require(sawAniso && sawFxaa && sawPostTune,
+                "kSm3dlDefaultConfigFiles must include deko3d_aniso, fxaa, and post_tune");
 
         // Verify Sm3dlMigrateGraphicsDefaultsInDir edge cases, legacy upgrade,
         // custom post_tune preservation, and idempotency after marker creation.
@@ -3277,46 +3282,68 @@ int main() {
         Require(!Sm3dlMigrateGraphicsDefaultsInDir(tmpBase.string().c_str()),
                 "nonexistent config directory must return false without creating directories");
 
-        // (a) Fresh empty config dir -> writes fxaa=1, v2 post_tune, and marker.
+        // (a) Fresh empty config dir -> writes deko3d_aniso=8, fxaa=1, v2 post_tune, and markers.
         const std::filesystem::path dirFresh = tmpBase / "fresh";
         std::filesystem::create_directories(dirFresh, ec);
         Require(Sm3dlMigrateGraphicsDefaultsInDir(dirFresh.string().c_str()),
                 "fresh config dir must run migration once");
-        Require(readAll(dirFresh / "fxaa") == "1\n" &&
+        Require(readAll(dirFresh / "deko3d_aniso") == "8\n" &&
+                readAll(dirFresh / "fxaa") == "1\n" &&
                 readAll(dirFresh / "post_tune") == std::string(kSm3dlDefaultPostTune) &&
-                std::filesystem::exists(dirFresh / std::string(kSm3dlGraphicsMigrationMarker), ec),
-                "fresh migration must seed fxaa=1, v2 post_tune, and marker");
+                std::filesystem::exists(dirFresh / std::string(kSm3dlGraphicsMigrationMarker), ec) &&
+                std::filesystem::exists(dirFresh / std::string(kSm3dlAnisoMigrationMarker), ec),
+                "fresh migration must seed deko3d_aniso=8, fxaa=1, v2 post_tune, and markers");
 
-        // (b) Legacy v0.4.2 OTA config dir (fxaa=0 + exact v1 post_tune with CRLF) -> upgrades both.
+        // (b) Legacy v0.4.2 OTA config dir (aniso=4, fxaa=0 + exact v1 post_tune with CRLF) -> upgrades all.
         const std::filesystem::path dirLegacy = tmpBase / "legacy";
         std::filesystem::create_directories(dirLegacy, ec);
+        writeAll(dirLegacy / "deko3d_aniso", " 4 \r\n");
         writeAll(dirLegacy / "fxaa", " 0 \r\n");
         writeAll(dirLegacy / "post_tune", std::string(kSm3dlLegacyPostTuneV1) + "\r\n");
         Require(Sm3dlMigrateGraphicsDefaultsInDir(dirLegacy.string().c_str()),
                 "legacy OTA config dir must run migration once");
-        Require(readAll(dirLegacy / "fxaa") == "1\n" &&
+        Require(readAll(dirLegacy / "deko3d_aniso") == "8\n" &&
+                readAll(dirLegacy / "fxaa") == "1\n" &&
                 readAll(dirLegacy / "post_tune") == std::string(kSm3dlDefaultPostTune),
-                "legacy OTA migration must restore fxaa=1 and upgrade legacy v1 post_tune");
+                "legacy OTA migration must upgrade aniso=4->8, restore fxaa=1, and upgrade v1 post_tune");
 
-        // (c) Idempotency: user later disables fxaa=0 and edits post_tune -> never overwritten!
+        // (c) Idempotency: user later edits aniso/fxaa/post_tune -> never overwritten!
+        writeAll(dirLegacy / "deko3d_aniso", "4\n");
         writeAll(dirLegacy / "fxaa", "0\n");
         writeAll(dirLegacy / "post_tune", "look=warm cas=0.10\n");
         Require(!Sm3dlMigrateGraphicsDefaultsInDir(dirLegacy.string().c_str()),
                 "marked config dir must skip migration on subsequent boots");
-        Require(readAll(dirLegacy / "fxaa") == "0\n" &&
+        Require(readAll(dirLegacy / "deko3d_aniso") == "4\n" &&
+                readAll(dirLegacy / "fxaa") == "0\n" &&
                 readAll(dirLegacy / "post_tune") == "look=warm cas=0.10\n",
                 "post-migration user Settings edits must never be overwritten");
 
-        // (d) Custom user post_tune before migration -> preserved verbatim while fxaa=0 is fixed!
+        // (d) Custom user aniso & post_tune before migration -> preserved verbatim while fxaa=0 is fixed!
         const std::filesystem::path dirCustom = tmpBase / "custom";
         std::filesystem::create_directories(dirCustom, ec);
+        writeAll(dirCustom / "deko3d_aniso", "16\n");
         writeAll(dirCustom / "fxaa", "0\n");
         writeAll(dirCustom / "post_tune", "look=vivid vib=0.25 cas=0.35\n");
         Require(Sm3dlMigrateGraphicsDefaultsInDir(dirCustom.string().c_str()),
                 "custom post_tune dir must still run one-time migration");
-        Require(readAll(dirCustom / "fxaa") == "1\n" &&
+        Require(readAll(dirCustom / "deko3d_aniso") == "16\n" &&
+                readAll(dirCustom / "fxaa") == "1\n" &&
                 readAll(dirCustom / "post_tune") == "look=vivid vib=0.25 cas=0.35\n",
-                "migration must upgrade broken fxaa=0 while preserving custom user post_tune verbatim");
+                "migration must preserve custom aniso and post_tune while fixing fxaa=0");
+
+        // (e) Already-v2-migrated dir with legacy aniso=4 and user-disabled fxaa=0:
+        //     upgrades only aniso=4->8 without touching user fxaa=0!
+        const std::filesystem::path dirV2Only = tmpBase / "v2only";
+        std::filesystem::create_directories(dirV2Only, ec);
+        writeAll(dirV2Only / std::string(kSm3dlGraphicsMigrationMarker), "1\n");
+        writeAll(dirV2Only / "deko3d_aniso", "4\n");
+        writeAll(dirV2Only / "fxaa", "0\n");
+        Require(Sm3dlMigrateGraphicsDefaultsInDir(dirV2Only.string().c_str()),
+                "v2-marked dir without aniso marker must still run one-time aniso 8x upgrade");
+        Require(readAll(dirV2Only / "deko3d_aniso") == "8\n" &&
+                readAll(dirV2Only / "fxaa") == "0\n" &&
+                !Sm3dlMigrateGraphicsDefaultsInDir(dirV2Only.string().c_str()),
+                "aniso OTA upgrade must preserve user fxaa=0 and run only once");
 
         std::filesystem::remove_all(tmpBase, ec);
 

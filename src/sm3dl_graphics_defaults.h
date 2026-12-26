@@ -33,8 +33,11 @@ inline constexpr std::string_view kSm3dlDefaultPostTune =
 inline constexpr std::string_view kSm3dlGraphicsMigrationMarker =
     ".sm3dl_v043_fxaa_post_v2";
 
+inline constexpr std::string_view kSm3dlAnisoMigrationMarker =
+    ".sm3dl_v043_aniso_8x_v1";
+
 // One-time safe migration inside an existing config directory.
-// Returns true if migration ran (and wrote the marker), false if already
+// Returns true if any migration ran (and wrote its marker), false if already
 // migrated or if configDir does not exist.
 [[nodiscard]] inline bool Sm3dlMigrateGraphicsDefaultsInDir(const char* configDir) noexcept {
     if (configDir == nullptr || configDir[0] == '\0') {
@@ -47,7 +50,11 @@ inline constexpr std::string_view kSm3dlGraphicsMigrationMarker =
             return false;
         }
         const std::filesystem::path markerPath = dir / std::string(kSm3dlGraphicsMigrationMarker);
-        if (std::filesystem::exists(markerPath, ec) && !ec) {
+        const std::filesystem::path anisoMarkerPath = dir / std::string(kSm3dlAnisoMigrationMarker);
+        const bool needFxaaPost = !(std::filesystem::exists(markerPath, ec) && !ec);
+        ec.clear();
+        const bool needAniso = !(std::filesystem::exists(anisoMarkerPath, ec) && !ec);
+        if (!needFxaaPost && !needAniso) {
             return false;
         }
 
@@ -90,17 +97,27 @@ inline constexpr std::string_view kSm3dlGraphicsMigrationMarker =
         };
 
         std::string cur;
-        const std::filesystem::path fxaaPath = dir / "fxaa";
-        if (!readTrimmed(fxaaPath, cur) || cur.empty() || cur == "0") {
-            writeFile(fxaaPath, "1\n");
+        if (needFxaaPost) {
+            const std::filesystem::path fxaaPath = dir / "fxaa";
+            if (!readTrimmed(fxaaPath, cur) || cur.empty() || cur == "0") {
+                writeFile(fxaaPath, "1\n");
+            }
+
+            const std::filesystem::path postTunePath = dir / "post_tune";
+            if (!readTrimmed(postTunePath, cur) || cur.empty() || cur == kSm3dlLegacyPostTuneV1) {
+                writeFile(postTunePath, kSm3dlDefaultPostTune);
+            }
+
+            writeFile(markerPath, "1\n");
         }
 
-        const std::filesystem::path postTunePath = dir / "post_tune";
-        if (!readTrimmed(postTunePath, cur) || cur.empty() || cur == kSm3dlLegacyPostTuneV1) {
-            writeFile(postTunePath, kSm3dlDefaultPostTune);
+        if (needAniso) {
+            const std::filesystem::path anisoPath = dir / "deko3d_aniso";
+            if (!readTrimmed(anisoPath, cur) || cur.empty() || cur == "4") {
+                writeFile(anisoPath, "8\n");
+            }
+            writeFile(anisoMarkerPath, "1\n");
         }
-
-        writeFile(markerPath, "1\n");
         return true;
     } catch (...) {
         return false;

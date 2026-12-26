@@ -659,8 +659,9 @@ int main() {
               titleHooks.BootPrewarmTextures.size() == Sm3dlSwitch::kSm3dlBootPrewarmTextures.size() &&
               titleHooks.BootPrewarmTextures.size() == 160U &&
               titleHooks.BuildVirtualRomFsFiles == &Sm3dlSwitch::BuildSm3dlBootVirtualRomFsFiles &&
-              titleHooks.PlanBootRomFsWarmRanges == &Sm3dlSwitch::PlanSm3dlBootRomFsWarmRanges,
-          "SM3DL TitleHooks configures HiddenUntilPressed, WarmGold cutscene skip accent, 160 boot prewarm seeds, BuildSm3dlBootVirtualRomFsFiles, and PlanSm3dlBootRomFsWarmRanges");
+              titleHooks.PlanBootRomFsWarmRanges == &Sm3dlSwitch::PlanSm3dlBootRomFsWarmRanges &&
+              titleHooks.GpuScaleForceLargeUnreplaced2d,
+          "SM3DL TitleHooks configures HiddenUntilPressed, WarmGold cutscene skip accent, 160 boot prewarm seeds, BuildSm3dlBootVirtualRomFsFiles, PlanSm3dlBootRomFsWarmRanges, and GpuScaleForceLargeUnreplaced2d");
     Check(titleHooks.Identity.GameFontArchive == "LocalizedData/EuEnglish/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[0] == "LocalizedData/UsEnglish/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[1] == "LocalizedData/CnSimpChinese/LayoutData/Font.szs" &&
@@ -670,17 +671,20 @@ int main() {
               titleHooks.DefaultDeko3dMsaa == 0U,
           "SM3DL TitleHooks covers font archives for all 6 retail regions (CN/TW/KR ahead of JP stub) and keeps DefaultDeko3dMsaa=0");
     {
+        bool foundAniso = false;
         bool foundFxaa = false;
         bool foundPostTune = false;
         for (const auto& entry : titleHooks.DefaultConfigFiles) {
-            if (entry.Filename == "fxaa") {
+            if (entry.Filename == "deko3d_aniso") {
+                foundAniso = (entry.Contents == "8\n");
+            } else if (entry.Filename == "fxaa") {
                 foundFxaa = (entry.Contents == "1\n");
             } else if (entry.Filename == "post_tune") {
                 foundPostTune = (entry.Contents == Sm3dlSwitch::kSm3dlDefaultPostTune);
             }
         }
-        Check(foundFxaa && foundPostTune,
-              "SM3DL TitleHooks DefaultConfigFiles enables fxaa=1 and calibrated v2 post_tune");
+        Check(foundAniso && foundFxaa && foundPostTune,
+              "SM3DL TitleHooks DefaultConfigFiles enables deko3d_aniso=8, fxaa=1, and calibrated v2 post_tune");
     }
     for (const sm3dl::coop::CoopBuild& b : sm3dl::coop::kCoopBuilds) {
         Check(b.PlayerModelAppear.Slot != 0U && b.CourseSelectMove.Slot != 0U &&

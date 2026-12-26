@@ -117,7 +117,7 @@
     { "start": "0x0042D9F0", "len": 4 }
   ],
   "default_config": {
-    "deko3d_aniso": "4\n",
+    "deko3d_aniso": "8\n",
     "deko3d_swapchain_images": "3\n",
     "fps60": "1\n",
     "fxaa": "1\n",
