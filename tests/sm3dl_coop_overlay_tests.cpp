@@ -668,8 +668,10 @@ int main() {
               titleHooks.Identity.GameFontArchiveFallbacks[2] == "LocalizedData/TwTradChinese/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[3] == "LocalizedData/KrKorean/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[4] == "LocalizedData/JpJapanese/LayoutData/Font.szs" &&
-              titleHooks.DefaultDeko3dMsaa == 0U,
-          "SM3DL TitleHooks covers font archives for all 6 retail regions (CN/TW/KR ahead of JP stub) and keeps DefaultDeko3dMsaa=0");
+              titleHooks.DefaultDeko3dMsaa == 0U &&
+              titleHooks.StartDepthPrepassEnabled &&
+              titleHooks.InitialDockedDrsScale == 3.75F,
+          "SM3DL TitleHooks covers font archives for all 6 retail regions (CN/TW/KR ahead of JP stub), keeps DefaultDeko3dMsaa=0, and sets StartDepthPrepassEnabled + InitialDockedDrsScale=3.75F");
     {
         bool foundAniso = false;
         bool foundFxaa = false;

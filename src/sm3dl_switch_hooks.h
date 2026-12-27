@@ -297,7 +297,7 @@ inline constexpr std::array<StarboardCtr::BootPrewarmTextureSeed, 160> kSm3dlBoo
     {0xad59732c2a07024cULL, true, 64U, 64U, 9U, true, true},    // TitleStart: MyGuidePad
     {0xdcc7047f06224c25ULL, true, 64U, 64U, 9U, true, true},    // TitleStart: MyGuideY
     // Non-blocking background TitleStage 3D/world seeds (33 entries; UiTexture=false, Blocking=false):
-    // Verified Henriko 1080p ENVIRONMENT & MARIO textures on TitleStage (14 PNGs, ~4.0 MiB)
+    // Verified community HD pack ENVIRONMENT & MARIO textures on TitleStage (14 PNGs, ~4.0 MiB)
     {0x660f89d824a98f25ULL, true, 128U, 128U, 12U, false, false}, // TitleField/StepB: HedgeLeefBasicNoPattern
     {0x1f7a3a26dcb0ebe4ULL, true, 256U, 256U, 12U, false, false}, // TitleField/StepB: SoilLayerB_LC_dif
     {0x21f90eb3b034368cULL, true, 128U, 128U, 12U, false, false}, // TitleFieldStepB: FieldWalk_dif
@@ -549,6 +549,8 @@ static_assert([]() constexpr {
     hooks.IsGameplayHapticsSuppressed = &Sm3dlGameplayHapticsSuppressed;
     hooks.DspMusicWaveHashes = kSm3dlDspMusicWaveHashes;
     hooks.DefaultPostAoOff = true;
+    hooks.StartDepthPrepassEnabled = true;
+    hooks.InitialDockedDrsScale = 3.75F;
     hooks.DefaultTitleLogoScale = 0.75F;
     hooks.DefaultIntroCounterScale = 0.80F;
     hooks.BootPrewarmTextures = kSm3dlBootPrewarmTextures;
