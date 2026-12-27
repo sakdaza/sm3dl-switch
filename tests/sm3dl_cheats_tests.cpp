@@ -1,5 +1,6 @@
 #include "sm3dl_boot_romfs.h"
 #include "sm3dl_cheats.h"
+#include "sm3dl_coop_build.h"
 #include "sm3dl_switch_hooks.h"
 
 #include <algorithm>
@@ -2360,9 +2361,10 @@ int main() {
     {
         Require(kSm3dlBootPreloadMaxLayoutFileBytes == 256U * 1024U &&
                 kSm3dlBootPreloadMaxLocalizedFileBytes == 512U * 1024U &&
+                kSm3dlBootPreloadMaxFontArchiveBytes == 4U * 1024U * 1024U &&
                 kSm3dlBootPreloadMaxSoundArchiveBytes == 16U * 1024U * 1024U &&
                 kSm3dlBootPreloadMaxTotalBytes == 24U * 1024U * 1024U,
-                "Boot RomFS preload limits must cover 256 KiB layouts, 512 KiB localized fonts, 16 MiB BCSAR, and 24 MiB total cap");
+                "Boot RomFS preload limits must cover 256 KiB layouts, 512 KiB localized files, 4 MiB CJK fonts, 16 MiB BCSAR, and 24 MiB total cap");
 
         struct FakeRomFile {
             uint64_t Offset = 0U;
@@ -2543,6 +2545,52 @@ int main() {
                 SelectSm3dlSyncBootPreloadBudgetBytes(0U, 0U) ==
                     kSm3dlRomFsSyncBootPreloadCapBytes,
                 "SelectSm3dlSyncBootPreloadBudgetBytes must cap mount-time sync preload at <= 24 MiB");
+
+        // 14c. CJK Font.szs (> 512 KiB, up to 4 MiB) must preload cleanly in sync boot
+        //      and fall back to Stage 3a async warm when a tight Applet sync budget skips it,
+        //      while oversized non-font LocalizedData archives (> 512 KiB) stay skipped.
+        {
+            FakeRomCtx cjkCtx;
+            cjkCtx.Files["SoundData/RedPepperSound.bcsar"] = {
+                0x100000U, std::vector<uint8_t>(15U * 1024U * 1024U, 0x11U)};
+            cjkCtx.Files["LocalizedData/CnSimpChinese/LayoutData/Font.szs"] = {
+                0x20000U, std::vector<uint8_t>(1536U * 1024U, 0x55U)}; // 1.5 MiB CJK NARC font
+            cjkCtx.Files["LocalizedData/CnSimpChinese/LayoutData/HugeUnused.szs"] = {
+                0x30000U, std::vector<uint8_t>(600U * 1024U, 0x66U)};  // non-font > 512 KiB
+            StarboardCtr::TitleRomFsReader cjkReader = reader;
+            cjkReader.Context = &cjkCtx;
+
+            std::vector<StarboardCtr::TitleVirtualRomFsFile> cjkSync;
+            const auto leanStats = BuildSm3dlBootVirtualRomFsFilesWithBudget(
+                cjkReader, cjkSync, kSm3dlRomFsPreloadBudgetLeanBytes);
+            bool gotCjkFont = false;
+            bool gotHugeUnused = false;
+            for (const auto& vf : cjkSync) {
+                if (vf.Path == "LocalizedData/CnSimpChinese/LayoutData/Font.szs" &&
+                    vf.StaticData.size() == 1536U * 1024U) {
+                    gotCjkFont = true;
+                }
+                if (vf.Path == "LocalizedData/CnSimpChinese/LayoutData/HugeUnused.szs") {
+                    gotHugeUnused = true;
+                }
+            }
+            Require(leanStats.FilesLoaded == 2U && gotCjkFont && !gotHugeUnused,
+                    "1.5 MiB CJK Font.szs must sync-preload while >512 KiB non-font LocalizedData stays skipped");
+
+            // Under a 16 MiB Applet sync cap with 15 MiB BCSAR already queued, the 1.5 MiB
+            // CJK Font.szs is skipped in sync boot and picked up in Stage 3a async warm!
+            std::vector<StarboardCtr::TitleRomFsWarmRange> cjkWarm;
+            uint64_t syncPrefix = 99U;
+            const auto warmStats = PlanSm3dlBootRomFsWarmRangesWithBudget(
+                cjkReader, cjkWarm, &syncPrefix,
+                kSm3dlRomFsPreloadBudgetMediumBytes,
+                kSm3dlRomFsPreloadBudgetAppletBytes);
+            Require(syncPrefix == 0U && warmStats.Stage3Ranges == 1U &&
+                    cjkWarm.size() == 1U &&
+                    cjkWarm[0].AbsoluteOffset == 0x20000U &&
+                    cjkWarm[0].Size == 1536U * 1024U,
+                    "CJK Font.szs skipped by tight sync budget must warm asynchronously in Stage 3a");
+        }
 
         // Zero budget, null callbacks, and partial read failure handling.
         {
@@ -3567,6 +3615,79 @@ int main() {
                     "disabling all cheats on real retail code.bin must restore every gameplay vtable slot");
             std::printf("  real code.bin verified (cheats): %s -> build[%zu]\n",
                         path.filename().string().c_str(), matchedIdx);
+        }
+    }
+
+    // 11-ROM Global SM3DL Parity Audit (EUR Rev 0/1/2, JPN Rev 0/1/2, USA Rev 0/1, KOR, TWN, CHN).
+    {
+        // Verify all 5 default config files match calibrated v0.4.3 defaults.
+        Require(kSm3dlDefaultConfigFiles.size() == 5U &&
+                kSm3dlDefaultConfigFiles[0].Filename == "deko3d_aniso" &&
+                kSm3dlDefaultConfigFiles[0].Contents == "8\n" &&
+                kSm3dlDefaultConfigFiles[1].Filename == "fxaa" &&
+                kSm3dlDefaultConfigFiles[1].Contents == "1\n" &&
+                kSm3dlDefaultConfigFiles[2].Filename == "post_ao" &&
+                kSm3dlDefaultConfigFiles[2].Contents == "0\n" &&
+                kSm3dlDefaultConfigFiles[3].Filename == "post_grade" &&
+                kSm3dlDefaultConfigFiles[3].Contents == "1\n" &&
+                kSm3dlDefaultConfigFiles[4].Filename == "post_tune" &&
+                kSm3dlDefaultConfigFiles[4].Contents == kSm3dlDefaultPostTune,
+                "kSm3dlDefaultConfigFiles must match v0.4.3 FXAA + 8x aniso + post_tune defaults");
+        // Verify 3-family (11-ROM) cross-table parity between Cheats and Co-op.
+        static_assert(Sm3dlCheats::kKnownBuilds.size() == sm3dl::coop::kCoopBuilds.size() &&
+                      sm3dl::coop::kCoopBuilds.size() == 3U);
+        for (size_t i = 0U; i < 3U; ++i) {
+            const auto& ch = Sm3dlCheats::kKnownBuilds[i];
+            const auto& co = sm3dl::coop::kCoopBuilds[i];
+            Require(ch.AppGlobalPtr == co.AppPtr &&
+                    ch.PlayerNoDamageIsNoDamageSlot == co.PlayerNoDamage.Slot &&
+                    ch.PlayerNoDamageIsNoDamageOrigPc == co.PlayerNoDamage.Original &&
+                    ch.SafeStringVtable == co.SafeStringVtable &&
+                    ch.OperatorNewPc == co.OperatorNewHeapPc,
+                    "Cheats and Co-op build tables must share exact AppPtr, PlayerNoDamage, SafeString, and operator new across all 3 retail families");
+        }
+        // Verify W5-Castle Lava / PlayerActionResetter region-invariant struct offsets.
+        Require(sm3dl::coop::kStateHolderActionGraph == 0x48U &&
+                sm3dl::coop::kStateHolderActionResetter == 0x88U &&
+                sm3dl::coop::kActionGraphCurrentNode == 0x00U &&
+                sm3dl::coop::kActionGraphNextNode == 0x04U &&
+                sm3dl::coop::kActionResetterGraph == 0x00U &&
+                sm3dl::coop::kActionResetterWaitNode == 0x04U &&
+                sm3dl::coop::kActionResetterFlags == 0x08U &&
+                sm3dl::coop::kStateActionGraph == 0x08U &&
+                sm3dl::coop::kStateDeadCounter == 0x10U &&
+                sm3dl::coop::kDeadCounterCount == 0x04U &&
+                sm3dl::coop::kStateIsActionDieSlot == 0x10U,
+                "PlayerActionResetter / PlayerActionGraph / mDeadCounter struct offsets must remain region-invariant");
+        // When run from repo root, verify kit/supported.json and kit/starboard-game.json
+        // both cover all 6 retail region entries (11 ROM revisions) and matching config-defaults.
+        const auto readTextFile = [](const std::filesystem::path& p) -> std::string {
+            std::ifstream in(p, std::ios::binary);
+            return in ? std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>())
+                      : std::string{};
+        };
+        const std::string supportedJson = readTextFile("kit/supported.json");
+        const std::string gameJson = readTextFile("kit/starboard-game.json");
+        if (!supportedJson.empty() && !gameJson.empty()) {
+            const std::array<const char*, 6> kRegionHashes{{
+                "e1d7e188ff88467df776c17cec45c44857fadf5b699944baa8cddcae7d939e64", // EUR Rev 0/1/2
+                "885dcaed5994076732b1f99e452a6f06493c23464ae0509ebbf44b8c6fd614a7", // JPN Rev 0/1/2
+                "c705711154b1c514d7a0b5d133fabff42834110b198bd4cf86397d0d1c1597e9", // USA Rev 0/1
+                "820940dc19b86f8d47515973d9f1484c4efc0571a729c294e85b53e5097fda56", // KOR
+                "6207415ee0c6d2dff53d65b39cc2b05318a3b25e62e39639ab2a7243d96357f0", // TWN
+                "11ca2f6fa7e8b9553737830899787e7236f4fdbf8b96ed03c99fbe6a8939b37d", // CHN
+            }};
+            for (const char* hash : kRegionHashes) {
+                Require(supportedJson.find(hash) != std::string::npos &&
+                        gameJson.find(hash) != std::string::npos,
+                        "All 6 retail SM3DL region hashes (11 ROMs) must be present in both kit/supported.json and kit/starboard-game.json");
+            }
+            for (const auto& cfgFile : kSm3dlDefaultConfigFiles) {
+                const std::string diskVal =
+                    readTextFile(std::filesystem::path("kit/config-defaults") / std::string(cfgFile.Filename));
+                Require(diskVal == cfgFile.Contents,
+                        "kit/config-defaults must match kSm3dlDefaultConfigFiles verbatim");
+            }
         }
     }
 

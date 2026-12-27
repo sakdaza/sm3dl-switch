@@ -83,6 +83,7 @@ inline constexpr uint64_t kSm3dlRomFsSyncBootPreloadCapBytes  = kSm3dlRomFsPrelo
 
 // Single-file safety caps and legacy Lean cap alias.
 inline constexpr uint64_t kSm3dlBootPreloadMaxFileBytes          = 2ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kSm3dlBootPreloadMaxFontArchiveBytes   = 4ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kSm3dlBootPreloadMaxSoundArchiveBytes  = 16ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kSm3dlBootPreloadMaxLocalizedFileBytes = 512ULL * 1024ULL;
 inline constexpr uint64_t kSm3dlBootPreloadMaxLayoutFileBytes    = 256ULL * 1024ULL;
@@ -487,7 +488,8 @@ static_assert(
 static_assert(
     kSm3dlBootPreloadMaxLayoutFileBytes <= kSm3dlBootPreloadMaxFileBytes &&
         kSm3dlBootPreloadMaxLocalizedFileBytes <= kSm3dlBootPreloadMaxFileBytes &&
-        kSm3dlBootPreloadMaxFileBytes <= kSm3dlBootPreloadMaxSoundArchiveBytes &&
+        kSm3dlBootPreloadMaxFileBytes <= kSm3dlBootPreloadMaxFontArchiveBytes &&
+        kSm3dlBootPreloadMaxFontArchiveBytes <= kSm3dlBootPreloadMaxSoundArchiveBytes &&
         kSm3dlBootPreloadMaxSoundArchiveBytes <= kSm3dlRomFsPreloadBudgetAppletBytes &&
         kSm3dlRomFsPreloadBudgetAppletBytes <= kSm3dlRomFsPreloadBudgetLeanBytes &&
         kSm3dlRomFsPreloadBudgetLeanBytes <= kSm3dlRomFsPreloadBudgetMediumBytes &&
@@ -602,9 +604,21 @@ inline void VisitSyncBootCatalog(
     enqueueDir("/SoundData/", kSm3dlBootPreloadMaxSoundArchiveBytes, "/stream/");
     enqueuePath("SoundData/RedPepperSound.bcsar", kSm3dlBootPreloadMaxSoundArchiveBytes);
 
-    // Stage 1b: LocalizedData fonts/messages (<= 512 KiB), LayoutData UI/HUD/wipe
-    // layouts (<= 256 KiB), and remaining TitleStage actor archives (~2.52 MiB total).
-    enqueueDir("/LocalizedData/", kSm3dlBootPreloadMaxLocalizedFileBytes);
+    // Stage 1b: LocalizedData fonts (up to 4 MiB for CJK NARC/SARC Font.szs across
+    // JPN/KOR/TWN/CHN) & messages (<= 512 KiB), LayoutData UI/HUD/wipe layouts
+    // (<= 256 KiB), and remaining TitleStage actor archives (~2.52 MiB EUR/USA).
+    if (reader.ListFiles != nullptr) {
+        std::vector<std::string> localized;
+        reader.ListFiles(reader.Context, "/LocalizedData/", localized);
+        std::sort(localized.begin(), localized.end());
+        for (const std::string& path : localized) {
+            const std::string_view sv(path);
+            const uint64_t cap = sv.ends_with("/Font.szs")
+                                     ? kSm3dlBootPreloadMaxFontArchiveBytes
+                                     : kSm3dlBootPreloadMaxLocalizedFileBytes;
+            enqueuePath(sv, cap);
+        }
+    }
     enqueueDir("/LayoutData/", kSm3dlBootPreloadMaxLayoutFileBytes);
     for (std::string_view path : kSm3dlTitleActorRomFsPaths) {
         enqueuePath(path, kSm3dlBootPreloadMaxFileBytes);
@@ -679,7 +693,20 @@ inline void VisitExtendedRomFsCatalog(
         }
     };
 
-    // Stage 3a: Co-op Luigi models/silhouettes + Mini Mario / Bowser demo animations.
+    // Stage 3a: Any LocalizedData Font.szs skipped by a tight sync budget (e.g.
+    // large CJK fonts in Applet Mode), plus Co-op Luigi models/silhouettes and
+    // Mini Mario / Bowser demo animations.
+    if (reader.ListFiles != nullptr) {
+        std::vector<std::string> localized;
+        reader.ListFiles(reader.Context, "/LocalizedData/", localized);
+        std::sort(localized.begin(), localized.end());
+        for (const std::string& path : localized) {
+            const std::string_view sv(path);
+            if (sv.ends_with("/Font.szs")) {
+                enqueuePath(sv, kSm3dlBootPreloadMaxFontArchiveBytes, /*isStage3=*/true);
+            }
+        }
+    }
     for (std::string_view path : kSm3dlCoopAndAnimRomFsPaths) {
         enqueuePath(path, kSm3dlBootPreloadMaxFileBytes, /*isStage3=*/true);
     }
