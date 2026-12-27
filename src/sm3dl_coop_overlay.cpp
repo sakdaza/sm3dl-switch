@@ -1387,9 +1387,11 @@ void DrawAttentionCornerBadge(TitleOverlayCanvas& canvas, const sm3dl::coop::Coo
     const bool sameChar = (snap.P1Luigi == snap.P2Luigi);
     const float w = canvas.Width();
     const float h = canvas.Height();
-    // Match SM3DL's generous bottom-left Reserve Item margin.
+    // Keep the bottom-right P2 badge aligned with SM3DL's right HUD margin and
+    // lifted cleanly above the bottom-right clock speeds pill (~685..713 at 720p,
+    // ~1028..1069 at 1080p) including outer outline and drop shadow.
     const float marginRight = 36.0F * s;
-    const float marginBottom = 30.0F * s;
+    const float marginBottom = 52.0F * s;
 
     // 1. Active 2P play OR on-screen floating bubble -> keep corners 100% clean!
     if (snap.Port1Joined && snap.Port1Connected && !snap.SitsOut) {

@@ -91,6 +91,7 @@ struct RecordedCanvas final : StarboardCtr::TitleOverlayCanvas {
     std::vector<TextDraw> Texts;
     std::vector<CircleDraw> Circles;
     std::vector<ImageDraw> Images;
+    std::vector<StarboardCtr::TitleOverlayRect> Rects;
     std::vector<char> DrawOrder; // 'I' = Image, 'T' = Text
     int RectCount = 0;
     int TriCount = 0;
@@ -99,6 +100,7 @@ struct RecordedCanvas final : StarboardCtr::TitleOverlayCanvas {
         Texts.clear();
         Circles.clear();
         Images.clear();
+        Rects.clear();
         DrawOrder.clear();
         RectCount = 0;
         TriCount = 0;
@@ -106,8 +108,14 @@ struct RecordedCanvas final : StarboardCtr::TitleOverlayCanvas {
 
     float Width() const noexcept override { return W; }
     float Height() const noexcept override { return H; }
-    void FillRect(const StarboardCtr::TitleOverlayRect&, uint32_t, float) override { ++RectCount; }
-    void StrokeRect(const StarboardCtr::TitleOverlayRect&, uint32_t, float, float) override { ++RectCount; }
+    void FillRect(const StarboardCtr::TitleOverlayRect& r, uint32_t, float) override {
+        Rects.push_back(r);
+        ++RectCount;
+    }
+    void StrokeRect(const StarboardCtr::TitleOverlayRect& r, uint32_t, float, float) override {
+        Rects.push_back(r);
+        ++RectCount;
+    }
     void FillCircle(float cx, float cy, float radius, uint32_t colour) override {
         Circles.push_back({cx, cy, radius, colour});
     }
@@ -538,6 +546,87 @@ int main() {
         canvas.Clear();
         Sm3dlSwitch::RenderSm3dlCoopOverlayForTest(canvas, s, 1.0);
         Check(canvas.HasText("?"), "disconnected P2 renders '?' reconnect indicator");
+    }
+
+    // 7b. Bottom-right Co-op P2 corner badges (Join Pill, Disconnected '?', and
+    //     Sitting Out) clear the bottom-right clock speeds pill (y=685..713 at
+    //     720p, y=1028..1069 at 1080p) at both handheld 720p and docked 1080p.
+    {
+        struct ModeCase {
+            float W;
+            float H;
+            float ClockTopY;
+        };
+        const ModeCase modes[2] = {
+            {1280.0F, 720.0F, 685.0F},
+            {1920.0F, 1080.0F, 1028.0F},
+        };
+        const auto maxDrawnBottomY = [](const RecordedCanvas& c) {
+            float maxY = 0.0F;
+            for (const auto& r : c.Rects) {
+                maxY = std::max(maxY, r.Y + r.H);
+            }
+            for (const auto& ci : c.Circles) {
+                maxY = std::max(maxY, ci.Cy + ci.R);
+            }
+            for (const auto& im : c.Images) {
+                maxY = std::max(maxY, im.Rect.Y + im.Rect.H);
+            }
+            return maxY;
+        };
+        const float origW = canvas.W;
+        const float origH = canvas.H;
+        for (const ModeCase& m : modes) {
+            canvas.W = m.W;
+            canvas.H = m.H;
+            const float sc = m.H / 720.0F;
+
+            // Join Pill (!Port1Joined)
+            auto joinSnap = MakeBaseSnapshot();
+            joinSnap.Port1Joined = false;
+            joinSnap.State = sm3dl::coop::P2State::Hidden;
+            joinSnap.Reason = sm3dl::coop::BubbleReason::Waiting;
+            canvas.Clear();
+            Sm3dlSwitch::RenderSm3dlCoopOverlayForTest(canvas, joinSnap, 1.0);
+            const float joinBottom = maxDrawnBottomY(canvas);
+            Check(!canvas.Rects.empty() && joinBottom <= m.ClockTopY - 10.0F * sc,
+                  m.H < 900.0F
+                      ? "720p Join Pill (including drop shadow) stays >= 10 px above bottom-right clock pill"
+                      : "1080p Join Pill (including drop shadow) stays >= 15 px above bottom-right clock pill");
+
+            // Disconnected '?' circle badge
+            auto discSnap = MakeBaseSnapshot();
+            discSnap.Port1Joined = true;
+            discSnap.Port1Connected = false;
+            discSnap.State = sm3dl::coop::P2State::Hidden;
+            discSnap.Reason = sm3dl::coop::BubbleReason::Waiting;
+            discSnap.BubblePosValid = false;
+            canvas.Clear();
+            Sm3dlSwitch::RenderSm3dlCoopOverlayForTest(canvas, discSnap, 1.0);
+            const float discBottom = maxDrawnBottomY(canvas);
+            Check(!canvas.Circles.empty() && discBottom <= m.ClockTopY - 6.0F * sc,
+                  m.H < 900.0F
+                      ? "720p disconnected P2 badge (including '?' cap shadow) stays cleanly above bottom-right clock pill"
+                      : "1080p disconnected P2 badge (including '?' cap shadow) stays cleanly above bottom-right clock pill");
+
+            // Sitting Out circle badge
+            auto sitSnap = MakeBaseSnapshot();
+            sitSnap.Port1Joined = true;
+            sitSnap.Port1Connected = true;
+            sitSnap.SitsOut = true;
+            sitSnap.State = sm3dl::coop::P2State::Hidden;
+            sitSnap.Reason = sm3dl::coop::BubbleReason::Waiting;
+            sitSnap.BubblePosValid = false;
+            canvas.Clear();
+            Sm3dlSwitch::RenderSm3dlCoopOverlayForTest(canvas, sitSnap, 1.0);
+            const float sitBottom = maxDrawnBottomY(canvas);
+            Check(!canvas.Circles.empty() && sitBottom <= m.ClockTopY - 6.0F * sc,
+                  m.H < 900.0F
+                      ? "720p sitting-out P2 badge stays cleanly above bottom-right clock pill"
+                      : "1080p sitting-out P2 badge stays cleanly above bottom-right clock pill");
+        }
+        canvas.W = origW;
+        canvas.H = origH;
     }
 
     // 8. Co-op keeps toasts anchored flush bottom-left (BottomLeftAvoidWidth = 0)
