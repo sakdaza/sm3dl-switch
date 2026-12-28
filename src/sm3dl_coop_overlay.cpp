@@ -961,8 +961,11 @@ void DrawNintendoShoulderCapBackground(TitleOverlayCanvas& canvas, const CoopOve
 
 void DrawNintendoShoulderCapLabel(TitleOverlayCanvas& canvas, float cx, float cy, float h,
                                   std::string_view label, float s, float alphaScale = 1.0F) noexcept {
-    const float fsz = h * 0.78F;
-    DrawChunkyMarioTextCentered(canvas, fsz, cx, cy, 0xFFFFFFFFU, label, s, alphaScale);
+    // Size to ~0.88x cap height and lift 1.5 px optically to counter MarioFont32's
+    // downward drop shadow and upper-cap rim/gloss contrast so the white glyph sits
+    // vertically centered inside the dark charcoal face.
+    const float fsz = h * 0.88F;
+    DrawChunkyMarioTextCentered(canvas, fsz, cx, cy - 1.5F * s, 0xFFFFFFFFU, label, s, alphaScale);
 }
 
 // Unified Super Mario 3D World glossy overhead badge ('P1' / 'P2') with generous padding.
@@ -1418,7 +1421,7 @@ void DrawAttentionCornerBadge(TitleOverlayCanvas& canvas, const sm3dl::coop::Coo
     // Nintendo [L] + [R] shoulder caps, and chunky MarioFont32 'P2'.
     if (!snap.Port1Joined) {
         const float pillH = 58.0F * s;
-        const float pillW = 216.0F * s;
+        const float pillW = 198.0F * s;
         const float x = w - marginRight - pillW;
         const float y = h - marginBottom - pillH;
         const float yMid = y + pillH * 0.5F;
@@ -1428,10 +1431,11 @@ void DrawAttentionCornerBadge(TitleOverlayCanvas& canvas, const sm3dl::coop::Coo
                                              static_cast<uint8_t>(148.0F + 36.0F * pulse), 252);
         DrawNintendoGlossyPill(canvas, assets, x, y, pillW, pillH, pillTint, s, alphaScale);
 
-        // Evenly balanced left-to-right margins: Luigi ring -> [L] + [R] -> P2.
+        // Evenly balanced left-to-right margins (~10.5 px on both left & right edges):
+        // Luigi ring -> [L] + [R] -> P2.
         const float headBob = std::sin(static_cast<float>(seconds) * 4.5F) * 1.0F * s;
         const float medR = 22.5F * s;
-        const float mx = x + 33.5F * s;
+        const float mx = x + 35.0F * s;
         DrawNintendoCharacterRing(canvas, mx, yMid + headBob, medR, snap.P2Luigi, sameChar, assets, false, s,
                                   alphaScale);
 
@@ -1440,7 +1444,7 @@ void DrawAttentionCornerBadge(TitleOverlayCanvas& canvas, const sm3dl::coop::Coo
         // batch to eliminate mid-pill texture-bind splits.
         const float tabW = 30.0F * s;
         const float tabH = 25.0F * s;
-        const float lx = mx + medR + 28.0F * s;
+        const float lx = mx + medR + 25.5F * s;
         const float plusX = lx + tabW * 0.5F + 11.5F * s;
         const float rx = plusX + 11.5F * s + tabW * 0.5F;
         DrawNintendoShoulderCapBackground(canvas, assets, lx, yMid, tabW, tabH, false, s, alphaScale);
@@ -1448,17 +1452,22 @@ void DrawAttentionCornerBadge(TitleOverlayCanvas& canvas, const sm3dl::coop::Coo
 
         DrawNintendoShoulderCapLabel(canvas, lx, yMid, tabH, "L", s, alphaScale);
         const float plusSz = 23.0F * s;
-        DrawChunkyMarioTextCentered(canvas, plusSz, plusX, yMid,
+        DrawChunkyMarioTextCentered(canvas, plusSz, plusX, yMid - 1.5F * s,
                                     PackRgba32(72, 42, 16, 255), "+", s, alphaScale);
         DrawNintendoShoulderCapLabel(canvas, rx, yMid, tabH, "R", s, alphaScale);
 
-        // Crisp native-outlined 'P2' centered with balanced right-edge margin.
+        // Crisp native-outlined 'P2' aligned so its right ink edge matches the left
+        // Luigi-ring edge margin (~10.5 px at 720p) on the same optical baseline.
         const uint32_t p2Fill = sameChar
             ? PackRgba32(64, 184, 255, 255)
             : (snap.P2Luigi ? PackRgba32(72, 232, 88, 255) : PackRgba32(255, 88, 72, 255));
         const float fsz = 24.0F * s;
-        const float p2CenterX = (rx + tabW * 0.5F + (x + pillW - 14.0F * s)) * 0.5F;
-        DrawChunkyMarioTextCentered(canvas, fsz, p2CenterX, yMid, p2Fill, "P2", s, alphaScale);
+        const auto p2Ink = canvas.MeasureTextInkBounds(TitleOverlayFont::Title, fsz, "P2");
+        const float p2InkW = (p2Ink.Valid && p2Ink.MaxX > p2Ink.MinX)
+            ? (p2Ink.MaxX - p2Ink.MinX)
+            : canvas.MeasureText(TitleOverlayFont::Title, fsz, "P2").W;
+        const float p2CenterX = x + pillW - 10.5F * s - p2InkW * 0.5F;
+        DrawChunkyMarioTextCentered(canvas, fsz, p2CenterX, yMid - 1.5F * s, p2Fill, "P2", s, alphaScale);
         return;
     }
 
