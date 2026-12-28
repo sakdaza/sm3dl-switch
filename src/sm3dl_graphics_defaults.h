@@ -45,6 +45,9 @@ inline constexpr std::string_view kSm3dlAnisoMigrationMarker =
 inline constexpr std::string_view kSm3dlWave13cMigrationMarker =
     ".sm3dl_v043_w13c_post_drs_v3";
 
+inline constexpr std::string_view kSm3dlWave18SmaaMigrationMarker =
+    ".sm3dl_v043_w18_smaa_handheld_v4";
+
 // One-time safe migration inside an existing config directory.
 // Returns true if any migration ran (and wrote its marker), false if already
 // migrated or if configDir does not exist.
@@ -61,12 +64,15 @@ inline constexpr std::string_view kSm3dlWave13cMigrationMarker =
         const std::filesystem::path markerPath = dir / std::string(kSm3dlGraphicsMigrationMarker);
         const std::filesystem::path anisoMarkerPath = dir / std::string(kSm3dlAnisoMigrationMarker);
         const std::filesystem::path w13cMarkerPath = dir / std::string(kSm3dlWave13cMigrationMarker);
+        const std::filesystem::path w18MarkerPath = dir / std::string(kSm3dlWave18SmaaMigrationMarker);
         const bool needFxaaPost = !(std::filesystem::exists(markerPath, ec) && !ec);
         ec.clear();
         const bool needAniso = !(std::filesystem::exists(anisoMarkerPath, ec) && !ec);
         ec.clear();
         const bool needW13c = !(std::filesystem::exists(w13cMarkerPath, ec) && !ec);
-        if (!needFxaaPost && !needAniso && !needW13c) {
+        ec.clear();
+        const bool needW18 = !(std::filesystem::exists(w18MarkerPath, ec) && !ec);
+        if (!needFxaaPost && !needAniso && !needW13c && !needW18) {
             return false;
         }
 
@@ -144,6 +150,21 @@ inline constexpr std::string_view kSm3dlWave13cMigrationMarker =
             }
 
             writeFile(w13cMarkerPath, "1\n");
+        }
+
+        if (needW18) {
+            // Upgrade untouched stock fxaa=1 (when no explicit deko3d_msaa
+            // override exists) to Fused SMAA 1x (fxaa=2) to pair with
+            // DefaultDeko3dMsaa=10 (Docked 2x MSAA / Handheld Fused SMAA 1x).
+            std::string msaaCur;
+            const bool hasExplicitMsaa = readTrimmed(dir / "deko3d_msaa", msaaCur) && !msaaCur.empty();
+            if (!hasExplicitMsaa) {
+                const std::filesystem::path fxaaPath = dir / "fxaa";
+                if (!readTrimmed(fxaaPath, cur) || cur.empty() || cur == "1") {
+                    writeFile(fxaaPath, "2\n");
+                }
+            }
+            writeFile(w18MarkerPath, "1\n");
         }
         return true;
     } catch (...) {

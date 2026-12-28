@@ -3299,8 +3299,8 @@ int main() {
                         "kSm3dlDefaultConfigFiles must default dynamic_resolution floor to 2.5");
             } else if (file.Filename == "fxaa") {
                 sawFxaa = true;
-                Require(file.Contents == "1\n",
-                        "kSm3dlDefaultConfigFiles must default fxaa to 1");
+                Require(file.Contents == "2\n",
+                        "kSm3dlDefaultConfigFiles must default fxaa to 2 (Fused SMAA 1x)");
             } else if (file.Filename == "post_tune") {
                 sawPostTune = true;
                 Require(file.Contents == kSm3dlDefaultPostTune &&
@@ -3338,19 +3338,20 @@ int main() {
         Require(!Sm3dlMigrateGraphicsDefaultsInDir(tmpBase.string().c_str()),
                 "nonexistent config directory must return false without creating directories");
 
-        // (a) Fresh empty config dir -> writes all Wave 13C defaults and markers.
+        // (a) Fresh empty config dir -> writes all Wave 18 defaults and markers.
         const std::filesystem::path dirFresh = tmpBase / "fresh";
         std::filesystem::create_directories(dirFresh, ec);
         Require(Sm3dlMigrateGraphicsDefaultsInDir(dirFresh.string().c_str()),
                 "fresh config dir must run migration once");
         Require(readAll(dirFresh / "deko3d_aniso") == "8\n" &&
                 readAll(dirFresh / "dynamic_resolution") == "2.5\n" &&
-                readAll(dirFresh / "fxaa") == "1\n" &&
+                readAll(dirFresh / "fxaa") == "2\n" &&
                 readAll(dirFresh / "post_tune") == std::string(kSm3dlDefaultPostTune) &&
                 std::filesystem::exists(dirFresh / std::string(kSm3dlGraphicsMigrationMarker), ec) &&
                 std::filesystem::exists(dirFresh / std::string(kSm3dlAnisoMigrationMarker), ec) &&
-                std::filesystem::exists(dirFresh / std::string(kSm3dlWave13cMigrationMarker), ec),
-                "fresh migration must seed Wave 13C defaults and all migration markers");
+                std::filesystem::exists(dirFresh / std::string(kSm3dlWave13cMigrationMarker), ec) &&
+                std::filesystem::exists(dirFresh / std::string(kSm3dlWave18SmaaMigrationMarker), ec),
+                "fresh migration must seed Wave 18 defaults and all migration markers");
 
         // (b) Legacy v0.4.2 OTA config dir (aniso=4, fxaa=0 + exact v1 post_tune with CRLF) -> upgrades all.
         const std::filesystem::path dirLegacy = tmpBase / "legacy";
@@ -3362,9 +3363,9 @@ int main() {
                 "legacy OTA config dir must run migration once");
         Require(readAll(dirLegacy / "deko3d_aniso") == "8\n" &&
                 readAll(dirLegacy / "dynamic_resolution") == "2.5\n" &&
-                readAll(dirLegacy / "fxaa") == "1\n" &&
+                readAll(dirLegacy / "fxaa") == "2\n" &&
                 readAll(dirLegacy / "post_tune") == std::string(kSm3dlDefaultPostTune),
-                "legacy OTA migration must upgrade aniso=4->8, restore fxaa=1, seed DRS, and upgrade v1 post_tune");
+                "legacy OTA migration must upgrade aniso=4->8, upgrade fxaa->2 (SMAA), seed DRS, and upgrade v1 post_tune");
 
         // (c) Idempotency: user later edits aniso/fxaa/post_tune/DRS -> never overwritten!
         writeAll(dirLegacy / "deko3d_aniso", "4\n");
@@ -3390,9 +3391,9 @@ int main() {
                 "custom post_tune dir must still run one-time migration");
         Require(readAll(dirCustom / "deko3d_aniso") == "16\n" &&
                 readAll(dirCustom / "dynamic_resolution") == "0\n" &&
-                readAll(dirCustom / "fxaa") == "1\n" &&
+                readAll(dirCustom / "fxaa") == "2\n" &&
                 readAll(dirCustom / "post_tune") == "look=vivid vib=0.25 cas=0.35\n",
-                "migration must preserve custom aniso, DRS, and post_tune while fixing fxaa=0");
+                "migration must preserve custom aniso, DRS, and post_tune while upgrading fxaa=0->2");
 
         // (e) Already-v2-migrated dir with legacy aniso=4, v2 post_tune, and user-disabled fxaa=0:
         //     upgrades aniso=4->8, v2->v3 post_tune, and seeds DRS without touching user fxaa=0!
@@ -3707,7 +3708,7 @@ int main() {
                 kSm3dlDefaultConfigFiles[1].Filename == "dynamic_resolution" &&
                 kSm3dlDefaultConfigFiles[1].Contents == "2.5\n" &&
                 kSm3dlDefaultConfigFiles[2].Filename == "fxaa" &&
-                kSm3dlDefaultConfigFiles[2].Contents == "1\n" &&
+                kSm3dlDefaultConfigFiles[2].Contents == "2\n" &&
                 kSm3dlDefaultConfigFiles[3].Filename == "post_ao" &&
                 kSm3dlDefaultConfigFiles[3].Contents == "0\n" &&
                 kSm3dlDefaultConfigFiles[4].Filename == "post_grade" &&

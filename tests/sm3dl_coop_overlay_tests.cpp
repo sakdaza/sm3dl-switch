@@ -806,10 +806,10 @@ int main() {
               titleHooks.Identity.GameFontArchiveFallbacks[2] == "LocalizedData/TwTradChinese/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[3] == "LocalizedData/KrKorean/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[4] == "LocalizedData/JpJapanese/LayoutData/Font.szs" &&
-              titleHooks.DefaultDeko3dMsaa == 2U &&
+              titleHooks.DefaultDeko3dMsaa == 10U &&
               titleHooks.StartDepthPrepassEnabled &&
               titleHooks.InitialDockedDrsScale == 0.0F,
-          "SM3DL TitleHooks covers font archives for all 6 retail regions (CN/TW/KR ahead of JP stub), enables DefaultDeko3dMsaa=2, and sets StartDepthPrepassEnabled + full-scale InitialDockedDrsScale=0.0F");
+          "SM3DL TitleHooks covers font archives for all 6 retail regions (CN/TW/KR ahead of JP stub), enables DefaultDeko3dMsaa=10 (Docked 2x / Handheld Fused SMAA), and sets StartDepthPrepassEnabled + full-scale InitialDockedDrsScale=0.0F");
     {
         bool foundAniso = false;
         bool foundDrs = false;
@@ -821,13 +821,13 @@ int main() {
             } else if (entry.Filename == "dynamic_resolution") {
                 foundDrs = (entry.Contents == "2.5\n");
             } else if (entry.Filename == "fxaa") {
-                foundFxaa = (entry.Contents == "1\n");
+                foundFxaa = (entry.Contents == "2\n");
             } else if (entry.Filename == "post_tune") {
                 foundPostTune = (entry.Contents == Sm3dlSwitch::kSm3dlDefaultPostTune);
             }
         }
         Check(foundAniso && foundDrs && foundFxaa && foundPostTune,
-              "SM3DL TitleHooks DefaultConfigFiles enables deko3d_aniso=8, dynamic_resolution=2.5, fxaa=1, and calibrated Wave 13C post_tune");
+              "SM3DL TitleHooks DefaultConfigFiles enables deko3d_aniso=8, dynamic_resolution=2.5, fxaa=2 (Fused SMAA 1x), and calibrated post_tune");
     }
     for (const sm3dl::coop::CoopBuild& b : sm3dl::coop::kCoopBuilds) {
         Check(b.PlayerModelAppear.Slot != 0U && b.CourseSelectMove.Slot != 0U &&

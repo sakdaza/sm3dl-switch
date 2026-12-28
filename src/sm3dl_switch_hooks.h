@@ -220,7 +220,7 @@ static_assert([]() constexpr {
 inline constexpr std::array<StarboardCtr::TitleDefaultConfigFile, 6> kSm3dlDefaultConfigFiles{{
     {"deko3d_aniso", "8\n"},
     {"dynamic_resolution", "2.5\n"},
-    {"fxaa", "1\n"},
+    {"fxaa", "2\n"},
     {"post_ao", "0\n"},
     {"post_grade", "1\n"},
     {"post_tune", kSm3dlDefaultPostTune},
@@ -551,7 +551,9 @@ static_assert([]() constexpr {
     hooks.IsGameplayHapticsSuppressed = &Sm3dlGameplayHapticsSuppressed;
     hooks.DspMusicWaveHashes = kSm3dlDspMusicWaveHashes;
     hooks.DefaultPostAoOff = true;
-    hooks.DefaultDeko3dMsaa = 2U;
+    // Docked: 2x hardware MSAA (768 MHz GPU); Handheld: Fused SMAA 1x (fxaa=2)
+    // so SM3DL holds locked 3.0x 720p60 and steps clocks below 460 MHz cleanly.
+    hooks.DefaultDeko3dMsaa = 10U;
     hooks.StartDepthPrepassEnabled = true;
     hooks.InitialDockedDrsScale = 0.0F;
     hooks.DefaultTitleLogoScale = 0.75F;
