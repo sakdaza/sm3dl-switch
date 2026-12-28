@@ -71,6 +71,7 @@ void Check(bool ok, const char* msg) {
 struct RecordedCanvas final : StarboardCtr::TitleOverlayCanvas {
     struct TextDraw {
         std::string Text;
+        float Size = 0.0F;
         float X = 0.0F;
         float Y = 0.0F;
         uint32_t Colour = 0U;
@@ -125,9 +126,19 @@ struct RecordedCanvas final : StarboardCtr::TitleOverlayCanvas {
                                                std::string_view text) override {
         return {static_cast<float>(text.size()) * size * 0.6F, size};
     }
-    void Text(StarboardCtr::TitleOverlayFont, float, float x, float y, uint32_t colour,
+    StarboardCtr::TitleOverlayInkBounds MeasureTextInkBounds(StarboardCtr::TitleOverlayFont, float size,
+                                                             std::string_view text) const override {
+        if (text.empty()) {
+            return StarboardCtr::TitleOverlayInkBounds{0.0F, 0.0F, 0.0F, 0.0F, 0.0F, size, false};
+        }
+        // Asymmetric glyph ink metrics (non-zero left/top bearings) to verify true ink centering.
+        const float advW = static_cast<float>(text.size()) * size * 0.62F;
+        return StarboardCtr::TitleOverlayInkBounds{
+            size * 0.09F, advW - size * 0.05F, size * 0.22F, size * 0.88F, advW, size, true};
+    }
+    void Text(StarboardCtr::TitleOverlayFont, float size, float x, float y, uint32_t colour,
               std::string_view text, float) override {
-        Texts.push_back({std::string(text), x, y, colour});
+        Texts.push_back({std::string(text), size, x, y, colour});
         DrawOrder.push_back('T');
     }
     void Image(uint32_t texture, const StarboardCtr::TitleOverlayRect& rect,
@@ -219,6 +230,43 @@ int main() {
         Check(canvas.Images.size() >= 2U && firstTextPos < canvas.DrawOrder.size() &&
                   lastImagePos < firstTextPos,
               "Join Pill batches shoulder-cap images before all L/+/R/P2 text labels (zero font-atlas split)");
+
+        // Verify DrawNintendoShoulderCapLabel centers 'L' and 'R' cleanly via MeasureTextInkBounds +
+        // ComputeCenteredInkOrigin (exact float origin reused for shadow and fill, zero hardcoded nudges).
+        const auto checkCapLabelCentered = [&](std::string_view label,
+                                               const StarboardCtr::TitleOverlayRect& capRect,
+                                               const char* msg) {
+            const float capCx = capRect.X + capRect.W * 0.5F;
+            const float capCy = capRect.Y + capRect.H * 0.5F;
+            std::vector<RecordedCanvas::TextDraw> hits;
+            for (const auto& t : canvas.Texts) {
+                if (t.Text == label) {
+                    hits.push_back(t);
+                }
+            }
+            const float sc = canvas.H / 720.0F;
+            bool ok = (hits.size() == 2U);
+            if (ok) {
+                const auto& shadow = hits[0];
+                const auto& fill = hits[1];
+                const auto ink = canvas.MeasureTextInkBounds(
+                    StarboardCtr::TitleOverlayFont::Title, fill.Size, label);
+                const float inkMidX = fill.X + (ink.MinX + ink.MaxX) * 0.5F;
+                const float inkMidY = fill.Y + (ink.MinY + ink.MaxY) * 0.5F;
+                ok = std::fabs(shadow.X - fill.X) < 1e-4F &&
+                     std::fabs((shadow.Y - fill.Y) - 1.6F * sc) < 1e-4F &&
+                     std::fabs(inkMidX - capCx) < 1e-3F &&
+                     std::fabs(inkMidY - capCy) < 1e-3F;
+            }
+            Check(ok, msg);
+        };
+        const size_t imgCount = canvas.Images.size();
+        checkCapLabelCentered(
+            "L", canvas.Images[imgCount - 2U].Rect,
+            "DrawNintendoShoulderCapLabel centers 'L' ink box dead-center on L cap with shared shadow/fill origin");
+        checkCapLabelCentered(
+            "R", canvas.Images[imgCount - 1U].Rect,
+            "DrawNintendoShoulderCapLabel centers 'R' ink box dead-center on R cap with shared shadow/fill origin");
     }
 
     // 3. Join Pill for Luigi P1 + Mario P2 reverse pairing (red Mario ring).

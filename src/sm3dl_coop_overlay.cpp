@@ -880,6 +880,18 @@ void DrawNintendoCharacterRing(TitleOverlayCanvas& canvas, float cx, float cy, f
                          ScaleRgba32Alpha(PackRgba32(255, 255, 255, 254), alphaScale), s);
 }
 
+[[nodiscard]] StarboardCtr::TitleOverlayPoint MeasureCenteredTextOrigin(
+    TitleOverlayCanvas& canvas, TitleOverlayFont font, float size,
+    std::string_view text, float cx, float cy) noexcept {
+    StarboardCtr::TitleOverlayInkBounds ink = canvas.MeasureTextInkBounds(font, size, text);
+    if (!ink.Valid && ink.AdvanceW <= 0.0F && !text.empty()) {
+        const StarboardCtr::TitleOverlaySize fallback = canvas.MeasureText(font, size, text);
+        ink.AdvanceW = fallback.W;
+        ink.LineH = fallback.H > 0.0F ? fallback.H : size;
+    }
+    return StarboardCtr::ComputeCenteredInkOrigin(ink, cx, cy);
+}
+
 // Clean native MarioFont32 renderer: MarioFont32.bcfnt already has Nintendo's signature
 // bold black outline baked directly into its font atlas, so drawing it cleanly once
 // (plus a subtle downward drop shadow) preserves crisp open letter counters ('P', 'A', 'R')
@@ -893,6 +905,19 @@ void DrawChunkyMarioText(TitleOverlayCanvas& canvas, float size, float x, float 
     canvas.Text(TitleOverlayFont::Title, size, x, y + 1.6F * s,
                 ScaleRgba32Alpha(PackRgba32(26, 16, 8, 130), alphaScale), text);
     canvas.Text(TitleOverlayFont::Title, size, x, y, ScaleRgba32Alpha(fill, alphaScale), text);
+}
+
+// Computes exact float ink-centered origin ONCE via MeasureTextInkBounds +
+// ComputeCenteredInkOrigin and reuses it identically for both shadow and fill
+// (zero 1-frame jump, zero motion jitter, zero hardcoded pixel nudges).
+void DrawChunkyMarioTextCentered(TitleOverlayCanvas& canvas, float size, float cx, float cy,
+                                 uint32_t fill, std::string_view text, float s,
+                                 float alphaScale = 1.0F) noexcept {
+    if (text.empty()) {
+        return;
+    }
+    const auto origin = MeasureCenteredTextOrigin(canvas, TitleOverlayFont::Title, size, text, cx, cy);
+    DrawChunkyMarioText(canvas, size, origin.X, origin.Y, fill, text, s, alphaScale);
 }
 
 // Nintendo-weight tactile glossy circular button cap matching SM3DL's bottom-left '+' button:
@@ -910,9 +935,7 @@ void DrawNintendoButtonCap(TitleOverlayCanvas& canvas, float cx, float cy, float
                       ScaleRgba32Alpha(PackRgba32(255, 255, 255, 96), alphaScale));
 
     const float fsz = radius * 1.44F;
-    const auto m = canvas.MeasureText(TitleOverlayFont::Title, fsz, glyph);
-    DrawChunkyMarioText(canvas, fsz, cx - m.W * 0.5F, cy - m.H * 0.5F - 0.6F * s,
-                        0xFFFFFFFFU, glyph, s, alphaScale);
+    DrawChunkyMarioTextCentered(canvas, fsz, cx, cy, 0xFFFFFFFFU, glyph, s, alphaScale);
 }
 
 // Authentic angled Nintendo Switch/3DS shoulder button cap silhouette ([L] / [R])
@@ -939,9 +962,7 @@ void DrawNintendoShoulderCapBackground(TitleOverlayCanvas& canvas, const CoopOve
 void DrawNintendoShoulderCapLabel(TitleOverlayCanvas& canvas, float cx, float cy, float h,
                                   std::string_view label, float s, float alphaScale = 1.0F) noexcept {
     const float fsz = h * 0.78F;
-    const auto m = canvas.MeasureText(TitleOverlayFont::Title, fsz, label);
-    DrawChunkyMarioText(canvas, fsz, cx - m.W * 0.5F, cy - m.H * 0.5F - 0.6F * s,
-                        0xFFFFFFFFU, label, s, alphaScale);
+    DrawChunkyMarioTextCentered(canvas, fsz, cx, cy, 0xFFFFFFFFU, label, s, alphaScale);
 }
 
 // Unified Super Mario 3D World glossy overhead badge ('P1' / 'P2') with generous padding.
@@ -961,10 +982,7 @@ void DrawOverheadPlayerPin(TitleOverlayCanvas& canvas,
 
     // Crisp pure-white MarioFont32 label with generous padding inside the glossy badge (y = 0.37 * pinH).
     const float fsz = 19.0F * s;
-    const auto m = canvas.MeasureText(TitleOverlayFont::Title, fsz, label);
-    const float tx = cx - m.W * 0.5F;
-    const float ty = topY + pinH * 0.37F - m.H * 0.5F - 0.6F * s;
-    DrawChunkyMarioText(canvas, fsz, tx, ty, 0xFFFFFFFFU, label, s);
+    DrawChunkyMarioTextCentered(canvas, fsz, cx, topY + pinH * 0.37F, 0xFFFFFFFFU, label, s);
 }
 
 void DrawSoapBubble3D(TitleOverlayCanvas& canvas, const sm3dl::coop::CoopHudSnapshot& snap,
@@ -1167,12 +1185,9 @@ void DrawPlayerMarkersOrOffscreen(TitleOverlayCanvas& canvas, const sm3dl::coop:
         DrawNintendoCharacterRing(canvas, ex, ey, badgeR, isLuigi, blueTint, assets, false, s);
 
         const float fsz = 18.0F * s;
-        const auto m = canvas.MeasureText(TitleOverlayFont::Title, fsz, label);
         // Flip P1/P2 label ABOVE the ring when the arrow points downward so they never collide.
-        const float labelY = (ny > 0.45F)
-                                 ? (ey - badgeR - m.H * 0.44F)
-                                 : (ey + badgeR - m.H * 0.56F);
-        DrawChunkyMarioText(canvas, fsz, ex - m.W * 0.5F, labelY, white, label, s);
+        const float labelCy = (ny > 0.45F) ? (ey - badgeR) : (ey + badgeR);
+        DrawChunkyMarioTextCentered(canvas, fsz, ex, labelCy, white, label, s);
     };
 
     // Super Mario 3D World visual discipline:
@@ -1433,9 +1448,8 @@ void DrawAttentionCornerBadge(TitleOverlayCanvas& canvas, const sm3dl::coop::Coo
 
         DrawNintendoShoulderCapLabel(canvas, lx, yMid, tabH, "L", s, alphaScale);
         const float plusSz = 23.0F * s;
-        const auto mPlus = canvas.MeasureText(TitleOverlayFont::Title, plusSz, "+");
-        DrawChunkyMarioText(canvas, plusSz, plusX - mPlus.W * 0.5F, yMid - mPlus.H * 0.5F - 0.6F * s,
-                            PackRgba32(72, 42, 16, 255), "+", s, alphaScale);
+        DrawChunkyMarioTextCentered(canvas, plusSz, plusX, yMid,
+                                    PackRgba32(72, 42, 16, 255), "+", s, alphaScale);
         DrawNintendoShoulderCapLabel(canvas, rx, yMid, tabH, "R", s, alphaScale);
 
         // Crisp native-outlined 'P2' centered with balanced right-edge margin.
@@ -1443,10 +1457,8 @@ void DrawAttentionCornerBadge(TitleOverlayCanvas& canvas, const sm3dl::coop::Coo
             ? PackRgba32(64, 184, 255, 255)
             : (snap.P2Luigi ? PackRgba32(72, 232, 88, 255) : PackRgba32(255, 88, 72, 255));
         const float fsz = 24.0F * s;
-        const auto m2 = canvas.MeasureText(TitleOverlayFont::Title, fsz, "P2");
         const float p2CenterX = (rx + tabW * 0.5F + (x + pillW - 14.0F * s)) * 0.5F;
-        DrawChunkyMarioText(canvas, fsz, p2CenterX - m2.W * 0.5F, yMid - m2.H * 0.5F - 0.8F * s,
-                            p2Fill, "P2", s, alphaScale);
+        DrawChunkyMarioTextCentered(canvas, fsz, p2CenterX, yMid, p2Fill, "P2", s, alphaScale);
         return;
     }
 
@@ -1463,9 +1475,7 @@ void DrawAttentionCornerBadge(TitleOverlayCanvas& canvas, const sm3dl::coop::Coo
         DrawNintendoButtonCap(canvas, bx, by, 15.5F * s, PackRgba32(246, 174, 28, 255), "?", s, alphaScale);
     } else {
         const float fsz = 19.0F * s;
-        const auto m2 = canvas.MeasureText(TitleOverlayFont::Title, fsz, "P2");
-        DrawChunkyMarioText(canvas, fsz, cx - m2.W * 0.5F, cy + ringR - m2.H * 0.54F,
-                            0xFFFFFFFFU, "P2", s, alphaScale);
+        DrawChunkyMarioTextCentered(canvas, fsz, cx, cy + ringR, 0xFFFFFFFFU, "P2", s, alphaScale);
     }
 }
 
