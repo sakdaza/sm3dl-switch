@@ -215,9 +215,10 @@ static_assert([]() constexpr {
 
 // First-boot config/ files seeded only when missing so .nro-only OTA
 // upgraders receive SM3DL's calibrated defaults without overwriting user edits.
-// Must match kit/config-defaults/{deko3d_aniso,fxaa,post_ao,post_grade,post_tune}.
-inline constexpr std::array<StarboardCtr::TitleDefaultConfigFile, 5> kSm3dlDefaultConfigFiles{{
+// Must match kit/config-defaults/{deko3d_aniso,dynamic_resolution,fxaa,post_ao,post_grade,post_tune}.
+inline constexpr std::array<StarboardCtr::TitleDefaultConfigFile, 6> kSm3dlDefaultConfigFiles{{
     {"deko3d_aniso", "8\n"},
+    {"dynamic_resolution", "2.5\n"},
     {"fxaa", "1\n"},
     {"post_ao", "0\n"},
     {"post_grade", "1\n"},
@@ -549,8 +550,9 @@ static_assert([]() constexpr {
     hooks.IsGameplayHapticsSuppressed = &Sm3dlGameplayHapticsSuppressed;
     hooks.DspMusicWaveHashes = kSm3dlDspMusicWaveHashes;
     hooks.DefaultPostAoOff = true;
+    hooks.DefaultDeko3dMsaa = 2U;
     hooks.StartDepthPrepassEnabled = true;
-    hooks.InitialDockedDrsScale = 3.75F;
+    hooks.InitialDockedDrsScale = 0.0F;
     hooks.DefaultTitleLogoScale = 0.75F;
     hooks.DefaultIntroCounterScale = 0.80F;
     hooks.BootPrewarmTextures = kSm3dlBootPrewarmTextures;

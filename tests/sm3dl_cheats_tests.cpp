@@ -3280,11 +3280,12 @@ int main() {
                 "ReadGuestCString must safely read unaligned strings terminating at an unmapped page edge");
     }
 
-    // 16b. GitHub #106 graphics defaults & one-time safe OTA migration + GitHub #107c
+    // 16b. GitHub #106 + Wave 13C graphics defaults & one-time safe OTA migration + GitHub #107c
     //      non-gameplay/cutscene stage name classification.
     {
-        // Verify kSm3dlDefaultConfigFiles matches calibrated aniso=8, fxaa=1, and v2 post_tune.
+        // Verify kSm3dlDefaultConfigFiles matches calibrated Wave 13C defaults.
         bool sawAniso = false;
+        bool sawDrs = false;
         bool sawFxaa = false;
         bool sawPostTune = false;
         for (const auto& file : kSm3dlDefaultConfigFiles) {
@@ -3292,6 +3293,10 @@ int main() {
                 sawAniso = true;
                 Require(file.Contents == "8\n",
                         "kSm3dlDefaultConfigFiles must default deko3d_aniso to 8");
+            } else if (file.Filename == "dynamic_resolution") {
+                sawDrs = true;
+                Require(file.Contents == "2.5\n",
+                        "kSm3dlDefaultConfigFiles must default dynamic_resolution floor to 2.5");
             } else if (file.Filename == "fxaa") {
                 sawFxaa = true;
                 Require(file.Contents == "1\n",
@@ -3300,12 +3305,15 @@ int main() {
                 sawPostTune = true;
                 Require(file.Contents == kSm3dlDefaultPostTune &&
                             file.Contents.find("cas=0.20") != std::string_view::npos &&
-                            file.Contents.find("edgeaa=0.85") != std::string_view::npos,
-                        "kSm3dlDefaultConfigFiles must ship calibrated cas=0.20 + edgeaa=0.85 post_tune");
+                            file.Contents.find("casfar=0.0") != std::string_view::npos &&
+                            file.Contents.find("bloom=0.09") != std::string_view::npos &&
+                            file.Contents.find("bloomth=0.82") != std::string_view::npos &&
+                            file.Contents.find("edgeaa=") == std::string_view::npos,
+                        "kSm3dlDefaultConfigFiles must ship calibrated Wave 13C post_tune");
             }
         }
-        Require(sawAniso && sawFxaa && sawPostTune,
-                "kSm3dlDefaultConfigFiles must include deko3d_aniso, fxaa, and post_tune");
+        Require(sawAniso && sawDrs && sawFxaa && sawPostTune,
+                "kSm3dlDefaultConfigFiles must include deko3d_aniso, dynamic_resolution, fxaa, and post_tune");
 
         // Verify Sm3dlMigrateGraphicsDefaultsInDir edge cases, legacy upgrade,
         // custom post_tune preservation, and idempotency after marker creation.
@@ -3330,17 +3338,19 @@ int main() {
         Require(!Sm3dlMigrateGraphicsDefaultsInDir(tmpBase.string().c_str()),
                 "nonexistent config directory must return false without creating directories");
 
-        // (a) Fresh empty config dir -> writes deko3d_aniso=8, fxaa=1, v2 post_tune, and markers.
+        // (a) Fresh empty config dir -> writes all Wave 13C defaults and markers.
         const std::filesystem::path dirFresh = tmpBase / "fresh";
         std::filesystem::create_directories(dirFresh, ec);
         Require(Sm3dlMigrateGraphicsDefaultsInDir(dirFresh.string().c_str()),
                 "fresh config dir must run migration once");
         Require(readAll(dirFresh / "deko3d_aniso") == "8\n" &&
+                readAll(dirFresh / "dynamic_resolution") == "2.5\n" &&
                 readAll(dirFresh / "fxaa") == "1\n" &&
                 readAll(dirFresh / "post_tune") == std::string(kSm3dlDefaultPostTune) &&
                 std::filesystem::exists(dirFresh / std::string(kSm3dlGraphicsMigrationMarker), ec) &&
-                std::filesystem::exists(dirFresh / std::string(kSm3dlAnisoMigrationMarker), ec),
-                "fresh migration must seed deko3d_aniso=8, fxaa=1, v2 post_tune, and markers");
+                std::filesystem::exists(dirFresh / std::string(kSm3dlAnisoMigrationMarker), ec) &&
+                std::filesystem::exists(dirFresh / std::string(kSm3dlWave13cMigrationMarker), ec),
+                "fresh migration must seed Wave 13C defaults and all migration markers");
 
         // (b) Legacy v0.4.2 OTA config dir (aniso=4, fxaa=0 + exact v1 post_tune with CRLF) -> upgrades all.
         const std::filesystem::path dirLegacy = tmpBase / "legacy";
@@ -3351,47 +3361,55 @@ int main() {
         Require(Sm3dlMigrateGraphicsDefaultsInDir(dirLegacy.string().c_str()),
                 "legacy OTA config dir must run migration once");
         Require(readAll(dirLegacy / "deko3d_aniso") == "8\n" &&
+                readAll(dirLegacy / "dynamic_resolution") == "2.5\n" &&
                 readAll(dirLegacy / "fxaa") == "1\n" &&
                 readAll(dirLegacy / "post_tune") == std::string(kSm3dlDefaultPostTune),
-                "legacy OTA migration must upgrade aniso=4->8, restore fxaa=1, and upgrade v1 post_tune");
+                "legacy OTA migration must upgrade aniso=4->8, restore fxaa=1, seed DRS, and upgrade v1 post_tune");
 
-        // (c) Idempotency: user later edits aniso/fxaa/post_tune -> never overwritten!
+        // (c) Idempotency: user later edits aniso/fxaa/post_tune/DRS -> never overwritten!
         writeAll(dirLegacy / "deko3d_aniso", "4\n");
+        writeAll(dirLegacy / "dynamic_resolution", "0\n");
         writeAll(dirLegacy / "fxaa", "0\n");
         writeAll(dirLegacy / "post_tune", "look=warm cas=0.10\n");
         Require(!Sm3dlMigrateGraphicsDefaultsInDir(dirLegacy.string().c_str()),
                 "marked config dir must skip migration on subsequent boots");
         Require(readAll(dirLegacy / "deko3d_aniso") == "4\n" &&
+                readAll(dirLegacy / "dynamic_resolution") == "0\n" &&
                 readAll(dirLegacy / "fxaa") == "0\n" &&
                 readAll(dirLegacy / "post_tune") == "look=warm cas=0.10\n",
                 "post-migration user Settings edits must never be overwritten");
 
-        // (d) Custom user aniso & post_tune before migration -> preserved verbatim while fxaa=0 is fixed!
+        // (d) Custom user aniso, DRS & post_tune before migration -> preserved verbatim while fxaa=0 is fixed!
         const std::filesystem::path dirCustom = tmpBase / "custom";
         std::filesystem::create_directories(dirCustom, ec);
         writeAll(dirCustom / "deko3d_aniso", "16\n");
+        writeAll(dirCustom / "dynamic_resolution", "0\n");
         writeAll(dirCustom / "fxaa", "0\n");
         writeAll(dirCustom / "post_tune", "look=vivid vib=0.25 cas=0.35\n");
         Require(Sm3dlMigrateGraphicsDefaultsInDir(dirCustom.string().c_str()),
                 "custom post_tune dir must still run one-time migration");
         Require(readAll(dirCustom / "deko3d_aniso") == "16\n" &&
+                readAll(dirCustom / "dynamic_resolution") == "0\n" &&
                 readAll(dirCustom / "fxaa") == "1\n" &&
                 readAll(dirCustom / "post_tune") == "look=vivid vib=0.25 cas=0.35\n",
-                "migration must preserve custom aniso and post_tune while fixing fxaa=0");
+                "migration must preserve custom aniso, DRS, and post_tune while fixing fxaa=0");
 
-        // (e) Already-v2-migrated dir with legacy aniso=4 and user-disabled fxaa=0:
-        //     upgrades only aniso=4->8 without touching user fxaa=0!
+        // (e) Already-v2-migrated dir with legacy aniso=4, v2 post_tune, and user-disabled fxaa=0:
+        //     upgrades aniso=4->8, v2->v3 post_tune, and seeds DRS without touching user fxaa=0!
         const std::filesystem::path dirV2Only = tmpBase / "v2only";
         std::filesystem::create_directories(dirV2Only, ec);
         writeAll(dirV2Only / std::string(kSm3dlGraphicsMigrationMarker), "1\n");
         writeAll(dirV2Only / "deko3d_aniso", "4\n");
         writeAll(dirV2Only / "fxaa", "0\n");
+        writeAll(dirV2Only / "post_tune", std::string(kSm3dlLegacyPostTuneV2) + "\n");
         Require(Sm3dlMigrateGraphicsDefaultsInDir(dirV2Only.string().c_str()),
-                "v2-marked dir without aniso marker must still run one-time aniso 8x upgrade");
+                "v2-marked dir without aniso/w13c markers must run Wave 13C upgrade once");
         Require(readAll(dirV2Only / "deko3d_aniso") == "8\n" &&
+                readAll(dirV2Only / "dynamic_resolution") == "2.5\n" &&
                 readAll(dirV2Only / "fxaa") == "0\n" &&
+                readAll(dirV2Only / "post_tune") == std::string(kSm3dlDefaultPostTune) &&
                 !Sm3dlMigrateGraphicsDefaultsInDir(dirV2Only.string().c_str()),
-                "aniso OTA upgrade must preserve user fxaa=0 and run only once");
+                "Wave 13C OTA upgrade must upgrade v2 post_tune and aniso=4->8 while preserving user fxaa=0");
 
         std::filesystem::remove_all(tmpBase, ec);
 
@@ -3620,19 +3638,21 @@ int main() {
 
     // 11-ROM Global SM3DL Parity Audit (EUR Rev 0/1/2, JPN Rev 0/1/2, USA Rev 0/1, KOR, TWN, CHN).
     {
-        // Verify all 5 default config files match calibrated v0.4.3 defaults.
-        Require(kSm3dlDefaultConfigFiles.size() == 5U &&
+        // Verify all 6 default config files match calibrated Wave 13C defaults.
+        Require(kSm3dlDefaultConfigFiles.size() == 6U &&
                 kSm3dlDefaultConfigFiles[0].Filename == "deko3d_aniso" &&
                 kSm3dlDefaultConfigFiles[0].Contents == "8\n" &&
-                kSm3dlDefaultConfigFiles[1].Filename == "fxaa" &&
-                kSm3dlDefaultConfigFiles[1].Contents == "1\n" &&
-                kSm3dlDefaultConfigFiles[2].Filename == "post_ao" &&
-                kSm3dlDefaultConfigFiles[2].Contents == "0\n" &&
-                kSm3dlDefaultConfigFiles[3].Filename == "post_grade" &&
-                kSm3dlDefaultConfigFiles[3].Contents == "1\n" &&
-                kSm3dlDefaultConfigFiles[4].Filename == "post_tune" &&
-                kSm3dlDefaultConfigFiles[4].Contents == kSm3dlDefaultPostTune,
-                "kSm3dlDefaultConfigFiles must match v0.4.3 FXAA + 8x aniso + post_tune defaults");
+                kSm3dlDefaultConfigFiles[1].Filename == "dynamic_resolution" &&
+                kSm3dlDefaultConfigFiles[1].Contents == "2.5\n" &&
+                kSm3dlDefaultConfigFiles[2].Filename == "fxaa" &&
+                kSm3dlDefaultConfigFiles[2].Contents == "1\n" &&
+                kSm3dlDefaultConfigFiles[3].Filename == "post_ao" &&
+                kSm3dlDefaultConfigFiles[3].Contents == "0\n" &&
+                kSm3dlDefaultConfigFiles[4].Filename == "post_grade" &&
+                kSm3dlDefaultConfigFiles[4].Contents == "1\n" &&
+                kSm3dlDefaultConfigFiles[5].Filename == "post_tune" &&
+                kSm3dlDefaultConfigFiles[5].Contents == kSm3dlDefaultPostTune,
+                "kSm3dlDefaultConfigFiles must match Wave 13C 8x aniso + DRS 2.5 + post_tune defaults");
         // Verify 3-family (11-ROM) cross-table parity between Cheats and Co-op.
         static_assert(Sm3dlCheats::kKnownBuilds.size() == sm3dl::coop::kCoopBuilds.size() &&
                       sm3dl::coop::kCoopBuilds.size() == 3U);

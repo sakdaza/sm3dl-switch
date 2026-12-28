@@ -1,1 +1,1 @@
-look=neutral vib=0.12 cas=0.20 bloom=0.10 bloomth=0.75 gi=0.12 edgeaa=0.85
+look=neutral vib=0.12 cas=0.20 casfar=0.0 bloom=0.09 bloomth=0.82 gi=0.12

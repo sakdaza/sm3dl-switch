@@ -749,33 +749,37 @@ int main() {
               titleHooks.BootPrewarmTextures.size() == 160U &&
               titleHooks.BuildVirtualRomFsFiles == &Sm3dlSwitch::BuildSm3dlBootVirtualRomFsFiles &&
               titleHooks.PlanBootRomFsWarmRanges == &Sm3dlSwitch::PlanSm3dlBootRomFsWarmRanges &&
+              !titleHooks.GpuScaleForceWorldTextures &&
               titleHooks.GpuScaleForceLargeUnreplaced2d,
-          "SM3DL TitleHooks configures HiddenUntilPressed, WarmGold cutscene skip accent, 160 boot prewarm seeds, BuildSm3dlBootVirtualRomFsFiles, PlanSm3dlBootRomFsWarmRanges, and GpuScaleForceLargeUnreplaced2d");
+          "SM3DL TitleHooks configures HiddenUntilPressed, WarmGold cutscene skip accent, 160 boot prewarm seeds, BuildSm3dlBootVirtualRomFsFiles, PlanSm3dlBootRomFsWarmRanges, and 2D postcard ScaleForce");
     Check(titleHooks.Identity.GameFontArchive == "LocalizedData/EuEnglish/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[0] == "LocalizedData/UsEnglish/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[1] == "LocalizedData/CnSimpChinese/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[2] == "LocalizedData/TwTradChinese/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[3] == "LocalizedData/KrKorean/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[4] == "LocalizedData/JpJapanese/LayoutData/Font.szs" &&
-              titleHooks.DefaultDeko3dMsaa == 0U &&
+              titleHooks.DefaultDeko3dMsaa == 2U &&
               titleHooks.StartDepthPrepassEnabled &&
-              titleHooks.InitialDockedDrsScale == 3.75F,
-          "SM3DL TitleHooks covers font archives for all 6 retail regions (CN/TW/KR ahead of JP stub), keeps DefaultDeko3dMsaa=0, and sets StartDepthPrepassEnabled + InitialDockedDrsScale=3.75F");
+              titleHooks.InitialDockedDrsScale == 0.0F,
+          "SM3DL TitleHooks covers font archives for all 6 retail regions (CN/TW/KR ahead of JP stub), enables DefaultDeko3dMsaa=2, and sets StartDepthPrepassEnabled + full-scale InitialDockedDrsScale=0.0F");
     {
         bool foundAniso = false;
+        bool foundDrs = false;
         bool foundFxaa = false;
         bool foundPostTune = false;
         for (const auto& entry : titleHooks.DefaultConfigFiles) {
             if (entry.Filename == "deko3d_aniso") {
                 foundAniso = (entry.Contents == "8\n");
+            } else if (entry.Filename == "dynamic_resolution") {
+                foundDrs = (entry.Contents == "2.5\n");
             } else if (entry.Filename == "fxaa") {
                 foundFxaa = (entry.Contents == "1\n");
             } else if (entry.Filename == "post_tune") {
                 foundPostTune = (entry.Contents == Sm3dlSwitch::kSm3dlDefaultPostTune);
             }
         }
-        Check(foundAniso && foundFxaa && foundPostTune,
-              "SM3DL TitleHooks DefaultConfigFiles enables deko3d_aniso=8, fxaa=1, and calibrated v2 post_tune");
+        Check(foundAniso && foundDrs && foundFxaa && foundPostTune,
+              "SM3DL TitleHooks DefaultConfigFiles enables deko3d_aniso=8, dynamic_resolution=2.5, fxaa=1, and calibrated Wave 13C post_tune");
     }
     for (const sm3dl::coop::CoopBuild& b : sm3dl::coop::kCoopBuilds) {
         Check(b.PlayerModelAppear.Slot != 0U && b.CourseSelectMove.Slot != 0U &&
