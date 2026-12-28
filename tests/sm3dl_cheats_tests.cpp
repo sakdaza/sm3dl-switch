@@ -3413,6 +3413,68 @@ int main() {
 
         std::filesystem::remove_all(tmpBase, ec);
 
+        // Wave 15C: extra_fragment_states.txt seeding, idempotency, upgrade,
+        // and custom user-edit preservation.
+        {
+            size_t stateLines = 0U;
+            bool sawBanner = false;
+            bool sawW11 = false;
+            bool sawMap = false;
+            for (const char ch : kSm3dlExtraFragmentStatesText) {
+                Require(static_cast<unsigned char>(ch) < 0x80U,
+                        "kSm3dlExtraFragmentStatesText must be pure 7-bit ASCII");
+            }
+            std::string_view rem = kSm3dlExtraFragmentStatesText;
+            while (!rem.empty()) {
+                const size_t nl = rem.find('\n');
+                const std::string_view line =
+                    (nl == std::string_view::npos) ? rem : rem.substr(0U, nl);
+                rem = (nl == std::string_view::npos) ? std::string_view{} : rem.substr(nl + 1U);
+                if (line.empty()) {
+                    continue;
+                }
+                if (line.front() == '#') {
+                    if (line == kSm3dlExtraFragmentStatesBanner) {
+                        sawBanner = true;
+                    }
+                    continue;
+                }
+                ++stateLines;
+                if (line.rfind("sm3dl_w1_1_00 ", 0U) == 0U) sawW11 = true;
+                if (line.rfind("sm3dl_map_05 ", 0U) == 0U) sawMap = true;
+                Require(line.find("080=") != std::string_view::npos &&
+                            line.find("0c0=") != std::string_view::npos &&
+                            line.find("weight=50000") != std::string_view::npos,
+                        "every seeded SM3DL fragment state line must include 080, 0c0, and priority weight");
+            }
+            Require(sawBanner && stateLines == 8U && sawW11 && sawMap,
+                    "kSm3dlExtraFragmentStatesText must carry v1 banner and all 8 captured SM3DL fragment states");
+
+            Require(!Sm3dlSeedExtraFragmentStatesInDir(nullptr) &&
+                        !Sm3dlSeedExtraFragmentStatesInDir(""),
+                    "null or empty SM3DL shadercache dir must be rejected safely");
+
+            const std::filesystem::path seedDir = tmpBase / "extra_frag_seed";
+            std::filesystem::remove_all(seedDir, ec);
+            const std::filesystem::path seedFile = seedDir / "extra_fragment_states.txt";
+            Require(Sm3dlSeedExtraFragmentStatesInDir(seedDir.string().c_str()),
+                    "seeding into missing SM3DL shadercache dir must create dir and write extra_fragment_states.txt");
+            Require(std::filesystem::exists(seedFile, ec) && !ec &&
+                        readAll(seedFile) == std::string(kSm3dlExtraFragmentStatesText),
+                    "seeded SM3DL extra_fragment_states.txt must match kSm3dlExtraFragmentStatesText byte-for-byte");
+            Require(!Sm3dlSeedExtraFragmentStatesInDir(seedDir.string().c_str()),
+                    "second SM3DL seed call on up-to-date managed file must be an idempotent no-op");
+            writeAll(seedFile, "# sm3dl-extra-fragment-states v0\nold_entry 080=1 0c0=0\n");
+            Require(Sm3dlSeedExtraFragmentStatesInDir(seedDir.string().c_str()) &&
+                        readAll(seedFile) == std::string(kSm3dlExtraFragmentStatesText),
+                    "older SM3DL managed banner must upgrade cleanly to current v1 seed list");
+            writeAll(seedFile, "# custom user seeds\nmy_custom 080=1 0c0=0\n");
+            Require(!Sm3dlSeedExtraFragmentStatesInDir(seedDir.string().c_str()) &&
+                        readAll(seedFile).find("my_custom 080=1 0c0=0") != std::string::npos,
+                    "user-authored SM3DL extra_fragment_states.txt without managed banner must be preserved");
+            std::filesystem::remove_all(seedDir, ec);
+        }
+
         // GitHub #107c: non-gameplay / cutscene stage name classification.
         Require(Sm3dlCheats::IsNonGameplayStageName("") &&
                 Sm3dlCheats::IsNonGameplayStageName("TitleStage") &&

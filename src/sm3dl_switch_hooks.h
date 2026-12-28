@@ -7,6 +7,7 @@
 #include "sm3dl_cheats_entry.h"
 #include "sm3dl_coop_entry.h"
 #include "sm3dl_coop_overlay.h"
+#include "sm3dl_extra_fragment_states.h"
 #include "sm3dl_graphics_defaults.h"
 #include "starboard_hd_rumble.h"
 #include "starboard_title_hooks.h"
@@ -565,6 +566,11 @@ static_assert([]() constexpr {
 
 inline void RegisterTitleHooks() noexcept {
     StarboardCtr::SetTitleHooks(MakeSm3dlTitleHooks());
+    // Seed captured SM3DL PICA fragment states into shadercache/ BEFORE
+    // RunSwitchShaderPrecompileIfNeeded() scans the directory so recipe=9
+    // precompiles W1-1, Mystery Box, and World Map fragment shaders ahead of
+    // time.
+    Sm3dlSeedExtraFragmentStatesOnSwitch();
 }
 
 } // namespace Sm3dlSwitch
