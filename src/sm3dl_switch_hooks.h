@@ -562,6 +562,7 @@ static_assert([]() constexpr {
     hooks.BuildVirtualRomFsFiles = &BuildSm3dlBootVirtualRomFsFiles;
     hooks.PlanBootRomFsWarmRanges = &PlanSm3dlBootRomFsWarmRanges;
     hooks.GpuScaleForceLargeUnreplaced2d = true;
+    hooks.GpuScaleForceWorldTextures = true;
     hooks.DefaultConfigFiles = kSm3dlDefaultConfigFiles;
     return hooks;
 }
