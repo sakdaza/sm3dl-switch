@@ -232,7 +232,7 @@ int main() {
               "Join Pill batches shoulder-cap images before all L/+/R/P2 text labels (zero font-atlas split)");
 
         // Verify DrawNintendoShoulderCapLabel centers 'L' and 'R' cleanly via MeasureTextInkBounds +
-        // ComputeCenteredInkOrigin (exact float origin reused for shadow and fill, zero hardcoded nudges).
+        // ComputeCenteredInkOrigin with the 1.5*sc optical lift that balances the downward drop shadow.
         const auto checkCapLabelCentered = [&](std::string_view label,
                                                const StarboardCtr::TitleOverlayRect& capRect,
                                                const char* msg) {
@@ -256,7 +256,7 @@ int main() {
                 ok = std::fabs(shadow.X - fill.X) < 1e-4F &&
                      std::fabs((shadow.Y - fill.Y) - 1.6F * sc) < 1e-4F &&
                      std::fabs(inkMidX - capCx) < 1e-3F &&
-                     std::fabs(inkMidY - capCy) < 1e-3F;
+                     std::fabs(inkMidY - (capCy - 1.5F * sc)) < 1e-3F;
             }
             Check(ok, msg);
         };
@@ -797,9 +797,9 @@ int main() {
               titleHooks.BootPrewarmTextures.size() == 160U &&
               titleHooks.BuildVirtualRomFsFiles == &Sm3dlSwitch::BuildSm3dlBootVirtualRomFsFiles &&
               titleHooks.PlanBootRomFsWarmRanges == &Sm3dlSwitch::PlanSm3dlBootRomFsWarmRanges &&
-              !titleHooks.GpuScaleForceWorldTextures &&
+              titleHooks.GpuScaleForceWorldTextures &&
               titleHooks.GpuScaleForceLargeUnreplaced2d,
-          "SM3DL TitleHooks configures HiddenUntilPressed, WarmGold cutscene skip accent, 160 boot prewarm seeds, BuildSm3dlBootVirtualRomFsFiles, PlanSm3dlBootRomFsWarmRanges, and 2D postcard ScaleForce");
+          "SM3DL TitleHooks configures HiddenUntilPressed, WarmGold cutscene skip accent, 160 boot prewarm seeds, BuildSm3dlBootVirtualRomFsFiles, PlanSm3dlBootRomFsWarmRanges, and 4x world + 2D postcard ScaleForce");
     Check(titleHooks.Identity.GameFontArchive == "LocalizedData/EuEnglish/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[0] == "LocalizedData/UsEnglish/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[1] == "LocalizedData/CnSimpChinese/LayoutData/Font.szs" &&
