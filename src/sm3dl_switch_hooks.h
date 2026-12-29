@@ -545,8 +545,7 @@ static_assert([]() constexpr {
     hooks.Settings.TranslateText = &TranslateSm3dlUiText;
     hooks.Cheats = WithSm3dlCoop(MakeSm3dlCheatsProvider());
     hooks.NativeOverlay = MakeSm3dlCoopOverlayProvider();
-    hooks.CutsceneSkip.HiddenUntilPressed = true;
-    hooks.CutsceneSkip.AccentRgba32 = StarboardCtr::kCutsceneSkipAccentWarmGold;
+    hooks.CutsceneSkip = MakeSm3dlCutsceneSkipProvider();
     hooks.DspHaptics = kSm3dlDspHaptics;
     hooks.IsGameplayHapticsSuppressed = &Sm3dlGameplayHapticsSuppressed;
     hooks.DspMusicWaveHashes = kSm3dlDspMusicWaveHashes;

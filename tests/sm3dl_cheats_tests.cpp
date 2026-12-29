@@ -125,6 +125,13 @@ struct FakeMemory {
         Bytes[addr] = b[0];
         Bytes[addr + 1U] = b[1];
     }
+    void PutU16(uint32_t addr, uint16_t v) {
+        MapRange(addr, 2U);
+        std::array<uint8_t, 2> b{};
+        std::memcpy(b.data(), &v, sizeof(v));
+        Bytes[addr] = b[0];
+        Bytes[addr + 1U] = b[1];
+    }
     void PutU8(uint32_t addr, uint8_t v) {
         Bytes[addr] = v;
     }
@@ -137,6 +144,12 @@ struct FakeMemory {
     int16_t GetS16(uint32_t addr) const {
         uint8_t b[2]{Bytes.at(addr), Bytes.at(addr + 1U)};
         int16_t v = 0;
+        std::memcpy(&v, b, sizeof(v));
+        return v;
+    }
+    uint16_t GetU16(uint32_t addr) const {
+        uint8_t b[2]{Bytes.at(addr), Bytes.at(addr + 1U)};
+        uint16_t v = 0;
         std::memcpy(&v, b, sizeof(v));
         return v;
     }
@@ -179,6 +192,10 @@ struct SyntheticSm3dl {
         Mem.PutU32(build.CoinCollectKillSlot, build.CoinCollectKillOrigPc);
         if (build.AreaObjIsInVolumeSlot != 0U) {
             Mem.PutU32(build.AreaObjIsInVolumeSlot, build.AreaObjIsInVolumeOrigPc);
+        }
+        if (build.Cutscene.CinemaSceneNrvPlaySlot != 0U) {
+            Mem.PutU32(build.Cutscene.CinemaSceneNrvPlaySlot,
+                       build.Cutscene.CinemaSceneNrvPlayOrigPc);
         }
         const uint32_t app = 0x08100000U;
         const uint32_t a1 = 0x08200000U;
@@ -1928,7 +1945,8 @@ int main() {
                 cheats.HandlesPc(Sm3dlCheats::kHookAnalogPostInputPc) &&
                 cheats.HandlesPc(Sm3dlCheats::kHookViewCtrlAreaIsInVolumePc) &&
                 cheats.HandlesPc(Sm3dlCheats::kHookViewCtrlAreaIsInVolumePostPc) &&
-                !cheats.HandlesPc(Sm3dlCheats::kHookViewCtrlAreaIsInVolumePostPc + 4U) &&
+                cheats.HandlesPc(Sm3dlCheats::kHookCinemaSceneNrvPlayPc) &&
+                !cheats.HandlesPc(Sm3dlCheats::kHookCinemaSceneNrvPlayPc + 4U) &&
                 !cheats.HandlesPc(Sm3dlCheats::kCoinCollectKillPc + 1U) &&
                 sim.Mem.GetU32(info.CoinCollectKillSlot) == Sm3dlCheats::kCoinCollectKillPc,
                 "all-off boot must patch CoinCollectKillSlot without enabling active gameplay hooks");
@@ -3600,8 +3618,8 @@ int main() {
             if (matchCount != 1U) continue;
 
             const auto& info = Sm3dlCheats::kKnownBuilds[matchedIdx];
-            // Verify all 17 vtable slots hold their exact original function pointers.
-            const std::array<std::pair<uint32_t, uint32_t>, 17> slots{{
+            // Verify all 18 vtable slots hold their exact original function pointers.
+            const std::array<std::pair<uint32_t, uint32_t>, 18> slots{{
                 {info.PartsMakeActorDeadSlot, info.PartsMakeActorDeadPc},
                 {info.KinokoAppearFromStockSlot, info.KinokoAppearFromStockPc},
                 {info.BlockPropellerAttackSensorSlot, info.BlockPropellerAttackSensorPc},
@@ -3619,10 +3637,39 @@ int main() {
                 {info.PlayerControlSlot, info.PlayerControlOrigPc},
                 {info.AnalogPostInputSlot, info.AnalogPostInputOrigPc},
                 {info.AreaObjIsInVolumeSlot, info.AreaObjIsInVolumeOrigPc},
+                {info.Cutscene.CinemaSceneNrvPlaySlot, info.Cutscene.CinemaSceneNrvPlayOrigPc},
             }};
             for (const auto& [slot, orig] : slots) {
                 Require(mem.GetU32(slot) == orig,
                         "real code.bin vtable slot must hold exact BuildInfo original PC");
+            }
+            // Verify all 7 skippable DemoStateBase vtables share DemoStateBase::kill (+0x14)
+            // and DemoStateBase::update (+0x18), and CinemaScene / PhotoLayout vtables are valid.
+            {
+                const uint32_t expectedKill = mem.GetU32(info.Cutscene.DemoWorldIntervalVtable + 0x14U);
+                const uint32_t expectedUpdate = mem.GetU32(info.Cutscene.DemoWorldIntervalVtable + 0x18U);
+                const std::array<uint32_t, 7> demoVts{{
+                    info.Cutscene.DemoWorldIntervalVtable,
+                    info.Cutscene.DemoOpeningVtable,
+                    info.Cutscene.DemoLuigiLetterVtable,
+                    info.Cutscene.DemoLastLetterVtable,
+                    info.Cutscene.DemoEndRollVtable,
+                    info.Cutscene.DemoLuigiRescueVtable,
+                    info.Cutscene.DemoStateDefaultVtable,
+                }};
+                Require(expectedKill >= 0x00100000U && expectedKill < 0x003A0000U &&
+                        expectedUpdate == expectedKill + 0x0CU,
+                        "real code.bin DemoStateBase::kill and update must be contiguous ARM32 functions");
+                for (uint32_t vt : demoVts) {
+                    Require(mem.GetU32(vt + 0x14U) == expectedKill &&
+                            mem.GetU32(vt + 0x18U) == expectedUpdate,
+                            "every skippable DemoStateBase vtable in real code.bin must inherit DemoStateBase::kill/update");
+                }
+                const uint32_t csKill = mem.GetU32(info.Cutscene.CinemaSceneVtable + 0x10U);
+                const uint32_t plMove = mem.GetU32(info.Cutscene.PhotoLayoutVtable + 0x0CU);
+                Require(csKill >= 0x00100000U && csKill < 0x003A0000U &&
+                        plMove == info.LayoutActorMovementPc,
+                        "real code.bin CinemaScene and PhotoLayout vtables must match exact runtime methods");
             }
 
             // Verify embedded strings byte-for-byte.
@@ -3670,6 +3717,7 @@ int main() {
                     liveCheats.GetStats().StageInitHookPatched &&
                     liveCheats.GetStats().CoinCollectKillHookPatched &&
                     liveCheats.GetStats().ViewCtrlAreaHookPatched &&
+                    liveCheats.GetStats().CutsceneSkipHookPatched &&
                     liveCheats.GetStats().ReserveDropHookPatched &&
                     liveCheats.GetStats().TimerLayoutHookPatched &&
                     liveCheats.GetStats().StageResultHookPatched &&
@@ -3771,6 +3819,386 @@ int main() {
                 Require(diskVal == cfgFile.Contents,
                         "kit/config-defaults must match kSm3dlDefaultConfigFiles verbatim");
             }
+        }
+    }
+
+    // Native SM3DL Cutscene Skip (all 6 retail regions / 11 ROMs):
+    // CinemaScene::NrvPlay detection, DemoGameOverStage exclusion, Photo Album
+    // unlock preservation (SaveFile + 0x1A), DemoEndRollCompleteStage dual-photo
+    // unlock, CutsceneSkipController HoldPlus flow, and clean reset on exit / load.
+    {
+        const auto skipProvider = MakeSm3dlCutsceneSkipProvider();
+        Require(skipProvider.Enabled() &&
+                skipProvider.ConsumePlusWhileActive &&
+                skipProvider.HiddenUntilPressed &&
+                skipProvider.AccentRgba32 == StarboardCtr::kCutsceneSkipAccentWarmGold,
+                "MakeSm3dlCutsceneSkipProvider() must be enabled with WarmGold accent and HiddenUntilPressed");
+
+        // All 12 photo names must resolve cleanly to bits 0..11; unknown names fail closed.
+        for (size_t i = 0U; i < kSm3dlPhotoNames.size(); ++i) {
+            Require(FindSm3dlPhotoBitIndex(kSm3dlPhotoNames[i]) == static_cast<int>(i),
+                    "FindSm3dlPhotoBitIndex must map all 12 SM3DL photos to exact bits 0..11");
+        }
+        Require(FindSm3dlPhotoBitIndex("PhotoWorldInterval06") == 6 &&
+                FindSm3dlPhotoBitIndex("PhotoComplete") == 11 &&
+                FindSm3dlPhotoBitIndex("PhotoUnknown") == -1 &&
+                FindSm3dlPhotoBitIndex("") == -1,
+                "FindSm3dlPhotoBitIndex must map known photos accurately and reject unknown names");
+
+        struct FakeGuest { std::array<uint32_t, 16> r{}; };
+        const auto putCString = [](FakeMemory& mem, uint32_t addr, std::string_view text) {
+            mem.MapRange(addr, text.size() + 1U);
+            for (size_t i = 0U; i < text.size(); ++i) {
+                mem.PutU8(addr + static_cast<uint32_t>(i), static_cast<uint8_t>(text[i]));
+            }
+            mem.PutU8(addr + static_cast<uint32_t>(text.size()), 0U);
+        };
+
+        for (size_t build = 0U; build < Sm3dlCheats::kKnownBuilds.size(); ++build) {
+            SyntheticSm3dl sim(build);
+            const auto& info = Sm3dlCheats::kKnownBuilds[build];
+            const auto& cs = info.Cutscene;
+            Sm3dlCheats cheats;
+            Sm3dlCheatConfig offCfg{};
+
+            // Boot with all cheats off arms CinemaSceneNrvPlaySlot cleanly.
+            cheats.Update(sim.Mem, offCfg);
+            Require(cheats.GetStats().CutsceneSkipHookPatched &&
+                    sim.Mem.GetU32(cs.CinemaSceneNrvPlaySlot) == Sm3dlCheats::kHookCinemaSceneNrvPlayPc &&
+                    !cheats.HasActiveCutscene(),
+                    "all-off boot must arm CinemaSceneNrvPlaySlot with inactive cutscene state");
+
+            const auto idleStatus = cheats.QueryCutsceneSkipStatus();
+            Require(!idleStatus.Active && !idleStatus.Waiting &&
+                    idleStatus.Mode == StarboardCtr::CutsceneSkipTriggerMode::HoldPlus &&
+                    idleStatus.HoldDurationSec == StarboardCtr::CutsceneSkipController::kDefaultHoldDurationSec &&
+                    !cheats.TriggerCutsceneSkip(),
+                    "idle cutscene skip must report inactive HoldPlus and reject TriggerSkip");
+
+            // Layout synthetic CinemaScene + DemoStateBase + DemoDirector + PhotoLayout.
+            const uint32_t kNk = 0x09800000U;
+            const uint32_t kCinema = 0x09800100U;
+            const uint32_t kStageSafeStr = 0x09800200U;
+            const uint32_t kDemoState = 0x09800300U;
+            const uint32_t kDemoDir = 0x09800400U;
+            const uint32_t kPhotoLayout = 0x09800500U;
+            const uint32_t kPhotoCompleteLayout = 0x09800600U;
+            const uint32_t kStageStr = 0x09800700U;
+            const uint32_t kPhotoStr = 0x09800800U;
+            const uint32_t kPhotoCompleteStr = 0x09800900U;
+
+            sim.Mem.MapRange(kNk, 0x20U);
+            sim.Mem.MapRange(kCinema, 0x50U);
+            sim.Mem.MapRange(kStageSafeStr, 0x10U);
+            sim.Mem.MapRange(kDemoState, 0x40U);
+            sim.Mem.MapRange(kDemoDir, 0x50U);
+            sim.Mem.MapRange(kPhotoLayout, 0x50U);
+            sim.Mem.MapRange(kPhotoCompleteLayout, 0x50U);
+
+            const auto setupScene = [&](uint32_t demoVt, std::string_view stageName,
+                                        std::string_view photoName,
+                                        std::string_view secondPhotoName = {},
+                                        bool putStageOnDemoState = true) {
+                sim.Mem.PutU32(kNk + 0x00U, kCinema);
+                sim.Mem.PutU32(kCinema + 0x00U, cs.CinemaSceneVtable);
+                sim.Mem.PutU8(kCinema + Sm3dlCutsceneSkip::kCinemaSceneAliveOff, 1U);
+                sim.Mem.PutU32(kCinema + Sm3dlCutsceneSkip::kCinemaSceneStageSafeStrOff, kStageSafeStr);
+                sim.Mem.PutU32(kCinema + Sm3dlCutsceneSkip::kCinemaSceneDemoStateOff, kDemoState);
+
+                putCString(sim.Mem, kStageStr, stageName);
+                sim.Mem.PutU32(kStageSafeStr + 0x00U, info.SafeStringVtable);
+                sim.Mem.PutU32(kStageSafeStr + Sm3dlCutsceneSkip::kSafeStringCstrOff, kStageStr);
+
+                sim.Mem.PutU32(kDemoState + 0x00U, demoVt);
+                sim.Mem.PutU32(kDemoState + Sm3dlCutsceneSkip::kDemoStateDemoDirOff, kDemoDir);
+                sim.Mem.PutU32(kDemoState + Sm3dlCutsceneSkip::kDemoStateStageNameOff,
+                               putStageOnDemoState ? kStageStr : 0U);
+                sim.Mem.PutU8(kDemoState + Sm3dlCutsceneSkip::kDemoStateIsDeadOff, 0U);
+
+                if (!photoName.empty()) {
+                    putCString(sim.Mem, kPhotoStr, photoName);
+                    sim.Mem.PutU32(kPhotoLayout + 0x00U, cs.PhotoLayoutVtable);
+                    sim.Mem.PutU32(kPhotoLayout + Sm3dlCutsceneSkip::kPhotoLayoutNameOff, kPhotoStr);
+                    sim.Mem.PutU32(kDemoDir + Sm3dlCutsceneSkip::kDemoDirPhotoLayoutOff, kPhotoLayout);
+                } else {
+                    sim.Mem.PutU32(kDemoDir + Sm3dlCutsceneSkip::kDemoDirPhotoLayoutOff, 0U);
+                }
+                if (!secondPhotoName.empty()) {
+                    putCString(sim.Mem, kPhotoCompleteStr, secondPhotoName);
+                    sim.Mem.PutU32(kPhotoCompleteLayout + 0x00U, cs.PhotoLayoutVtable);
+                    sim.Mem.PutU32(kPhotoCompleteLayout + Sm3dlCutsceneSkip::kPhotoLayoutNameOff,
+                                   kPhotoCompleteStr);
+                    sim.Mem.PutU32(kDemoState + Sm3dlCutsceneSkip::kDemoEndRollCompletePhotoOff,
+                                   kPhotoCompleteLayout);
+                } else {
+                    sim.Mem.PutU32(kDemoState + Sm3dlCutsceneSkip::kDemoEndRollCompletePhotoOff, 0U);
+                }
+            };
+
+            const auto tickCinemaPlay = [&]() -> bool {
+                FakeGuest st{};
+                st.r[1] = kNk;
+                uint32_t nextPc = 0U;
+                return cheats.ExecuteHook(Sm3dlCheats::kHookCinemaSceneNrvPlayPc, st, sim.Mem, &nextPc) &&
+                       nextPc == cs.CinemaSceneNrvPlayOrigPc;
+            };
+
+            // A. DemoGameOverStage MUST be excluded (both via demoState+0x0C and via cinemaScene+0x34 fallback).
+            setupScene(cs.DemoStateDefaultVtable, "DemoGameOverStage", "");
+            Require(tickCinemaPlay(), "CinemaScene NrvPlay hook must tail-branch on DemoGameOverStage");
+            Require(!cheats.QueryCutsceneSkipStatus().Active &&
+                    !cheats.QueryCutsceneSkipStatus().Waiting &&
+                    !cheats.TriggerCutsceneSkip() &&
+                    sim.Mem.GetU8(kDemoState + Sm3dlCutsceneSkip::kDemoStateIsDeadOff) == 0U &&
+                    cheats.GetCutsceneSkipStats().ExcludedDetections >= 1U,
+                    "DemoGameOverStage must be excluded from cutscene skip");
+
+            setupScene(cs.DemoStateDefaultVtable, "DemoGameOverStage", "", "", false);
+            Require(tickCinemaPlay() && !cheats.QueryCutsceneSkipStatus().Active,
+                    "DemoGameOverStage must also be excluded via cinemaScene+0x34 SafeString fallback");
+
+            // Unreadable stage name on DemoStateDefault must fail closed.
+            sim.Mem.PutU32(kDemoState + Sm3dlCutsceneSkip::kDemoStateStageNameOff, 0U);
+            sim.Mem.PutU32(kCinema + Sm3dlCutsceneSkip::kCinemaSceneStageSafeStrOff, 0U);
+            Require(tickCinemaPlay() && !cheats.QueryCutsceneSkipStatus().Active,
+                    "DemoStateDefault with unreadable stage name must fail closed");
+
+            // B. World 6->7 postcard cutscene (DemoWorldInterval06Stage):
+            //    verify detection, skip sets mIsDead=1, preserves existing + unlocks bit 6 (PhotoWorldInterval06),
+            //    and clears cleanly on scene exit.
+            sim.Mem.PutU16(sim.FileSlot1 + Sm3dlCutsceneSkip::kSaveFilePhotoBitsOff, 0x0003U); // bits 0,1 already unlocked
+            setupScene(cs.DemoWorldIntervalVtable, "DemoWorldInterval06Stage", "PhotoWorldInterval06");
+            Require(tickCinemaPlay(), "DemoWorldInterval06Stage tick must succeed");
+            {
+                const auto st = cheats.QueryCutsceneSkipStatus();
+                Require(st.Active && st.Waiting && cheats.HasActiveCutscene(),
+                        "DemoWorldInterval06Stage must publish Active=true, Waiting=true");
+            }
+            Require(cheats.TriggerCutsceneSkip(), "TriggerCutsceneSkip must accept while Waiting=true");
+            Require(!cheats.TriggerCutsceneSkip(), "second TriggerCutsceneSkip must reject duplicate request");
+            {
+                const auto st = cheats.QueryCutsceneSkipStatus();
+                Require(st.Active && !st.Waiting,
+                        "after TriggerCutsceneSkip, status must show Active=true, Waiting=false");
+            }
+            Require(tickCinemaPlay(), "post-trigger tick must execute skip cleanly");
+            Require(sim.Mem.GetU8(kDemoState + Sm3dlCutsceneSkip::kDemoStateIsDeadOff) == 1U &&
+                    sim.Mem.GetU16(sim.FileSlot1 + Sm3dlCutsceneSkip::kSaveFilePhotoBitsOff) ==
+                        static_cast<uint16_t>(0x0003U | (1U << 6U)) &&
+                    cheats.GetCutsceneSkipStats().SkipsTriggered == 1U &&
+                    cheats.GetCutsceneSkipStats().PhotosUnlocked == 1U,
+                    "skipping DemoWorldInterval06Stage must set mIsDead=1 and OR bit 6 into SaveFile+0x1A");
+
+            // CinemaScene::kill clears mIsAlive=0 -> next Update() clears active cutscene immediately.
+            sim.Mem.PutU8(kCinema + Sm3dlCutsceneSkip::kCinemaSceneAliveOff, 0U);
+            cheats.Update(sim.Mem, offCfg);
+            Require(!cheats.QueryCutsceneSkipStatus().Active &&
+                    !cheats.QueryCutsceneSkipStatus().Waiting &&
+                    !cheats.HasActiveCutscene(),
+                    "CinemaScene exit must clear cutscene skip state immediately");
+
+            // C. DemoEndRollCompleteStage dual-photo unlock (PhotoEndingLuigi bit 9 + PhotoComplete bit 11).
+            sim.Mem.PutU16(sim.FileSlot1 + Sm3dlCutsceneSkip::kSaveFilePhotoBitsOff, 0x0000U);
+            setupScene(cs.DemoEndRollVtable, "DemoEndRollCompleteStage",
+                       "PhotoEndingLuigi", "PhotoComplete");
+            Require(tickCinemaPlay() && cheats.QueryCutsceneSkipStatus().Waiting,
+                    "DemoEndRollCompleteStage must be skippable");
+            Require(cheats.TriggerCutsceneSkip(), "DemoEndRollCompleteStage must accept skip");
+            // Apply via Update() path as well (verifying both ExecuteHook and Update paths work).
+            cheats.Update(sim.Mem, offCfg);
+            Require(sim.Mem.GetU8(kDemoState + Sm3dlCutsceneSkip::kDemoStateIsDeadOff) == 1U &&
+                    sim.Mem.GetU16(sim.FileSlot1 + Sm3dlCutsceneSkip::kSaveFilePhotoBitsOff) ==
+                        static_cast<uint16_t>((1U << 9U) | (1U << 11U)),
+                    "skipping DemoEndRollCompleteStage must unlock both PhotoEndingLuigi (bit 9) and PhotoComplete (bit 11)");
+            // Following ExecuteHook sees mIsDead==1 and clears active cutscene cleanly.
+            Require(tickCinemaPlay() && !cheats.QueryCutsceneSkipStatus().Active,
+                    "ExecuteHook seeing mIsDead==1 must clear active cutscene cleanly");
+
+            // D. All remaining skippable DemoStateBase subclasses (Opening, LuigiLetter,
+            //    LastLetter, LuigiRescue, DemoStateDefault non-GameOver, WorldIntervalSpecial without photo).
+            const std::array<std::pair<uint32_t, std::pair<std::string_view, std::string_view>>, 6> cases{{
+                {cs.DemoOpeningVtable, {"DemoOpeningStage", "PhotoOpening"}},
+                {cs.DemoLuigiLetterVtable, {"DemoLuigiLetterStage", "PhotoLuigi"}},
+                {cs.DemoLastLetterVtable, {"DemoLastLetterStage", "PhotoEnding"}},
+                {cs.DemoLuigiRescueVtable, {"DemoLuigiRescueStage", ""}},
+                {cs.DemoWorldIntervalVtable, {"DemoWorldIntervalSpecialStage", ""}},
+                {cs.DemoStateDefaultVtable, {"DemoKoopaDownStage", ""}},
+            }};
+            for (const auto& [vt, names] : cases) {
+                sim.Mem.PutU16(sim.FileSlot1 + Sm3dlCutsceneSkip::kSaveFilePhotoBitsOff, 0x0000U);
+                setupScene(vt, names.first, names.second);
+                Require(tickCinemaPlay() && cheats.QueryCutsceneSkipStatus().Active &&
+                        cheats.QueryCutsceneSkipStatus().Waiting,
+                        "every skippable DemoStateBase subclass must activate cutscene skip");
+                Require(cheats.TriggerCutsceneSkip() && tickCinemaPlay() &&
+                        sim.Mem.GetU8(kDemoState + Sm3dlCutsceneSkip::kDemoStateIsDeadOff) == 1U,
+                        "every skippable DemoStateBase subclass must set mIsDead=1 on skip");
+                const int expectedBit = FindSm3dlPhotoBitIndex(names.second);
+                const uint16_t expectedMask =
+                    expectedBit >= 0 ? static_cast<uint16_t>(1U << static_cast<unsigned>(expectedBit))
+                                     : uint16_t{0U};
+                Require(sim.Mem.GetU16(sim.FileSlot1 + Sm3dlCutsceneSkip::kSaveFilePhotoBitsOff) ==
+                            expectedMask,
+                        "photo-carrying cutscenes must unlock exact bit while photo-less cutscenes leave SaveFile+0x1A untouched");
+                sim.Mem.PutU8(kCinema + Sm3dlCutsceneSkip::kCinemaSceneAliveOff, 0U);
+                cheats.Update(sim.Mem, offCfg);
+                Require(!cheats.QueryCutsceneSkipStatus().Active,
+                        "scene exit must clear cutscene state after each subclass skip");
+            }
+
+            // E. Clean reset on NoteStateRestored (savestate load) AND stale-heartbeat timeout.
+            setupScene(cs.DemoOpeningVtable, "DemoOpeningStage", "PhotoOpening");
+            Require(tickCinemaPlay() && cheats.QueryCutsceneSkipStatus().Active &&
+                    cheats.QueryCutsceneSkipStatus().Waiting,
+                    "DemoOpeningStage active before NoteStateRestored");
+            cheats.NoteStateRestored();
+            Require(!cheats.QueryCutsceneSkipStatus().Active &&
+                    !cheats.QueryCutsceneSkipStatus().Waiting &&
+                    !cheats.HasActiveCutscene(),
+                    "NoteStateRestored must immediately clear active cutscene skip state");
+
+            // Re-arm after NoteStateRestored and verify stale heartbeat auto-clears after 3 missed ticks.
+            cheats.Update(sim.Mem, offCfg);
+            Require(tickCinemaPlay() && cheats.QueryCutsceneSkipStatus().Active,
+                    "re-armed cutscene skip must detect active scene after NoteStateRestored");
+            cheats.Update(sim.Mem, offCfg); // consumes mTickedSinceUpdate
+            Require(cheats.QueryCutsceneSkipStatus().Active, "1st update after tick keeps scene active");
+            cheats.Update(sim.Mem, offCfg); // miss 1
+            cheats.Update(sim.Mem, offCfg); // miss 2
+            cheats.Update(sim.Mem, offCfg); // miss 3 -> auto-clear
+            Require(!cheats.QueryCutsceneSkipStatus().Active && !cheats.HasActiveCutscene(),
+                    "3 consecutive Update ticks without CinemaScene NrvPlay must auto-clear stale cutscene state");
+
+            // F. End-to-end CutsceneSkipController HoldPlus flow (HiddenUntilPressed + 0.55s hold + release latch).
+            setupScene(cs.DemoWorldIntervalVtable, "DemoWorldInterval01Stage", "PhotoWorldInterval01");
+            sim.Mem.PutU16(sim.FileSlot1 + Sm3dlCutsceneSkip::kSaveFilePhotoBitsOff, 0U);
+            Require(tickCinemaPlay(), "enter DemoWorldInterval01Stage");
+            StarboardCtr::CutsceneSkipProvider localProvider{};
+            localProvider.UserData = &cheats;
+            localProvider.QueryStatus = [](void* ud) noexcept {
+                return static_cast<Sm3dlCheats*>(ud)->QueryCutsceneSkipStatus();
+            };
+            localProvider.TriggerSkip = [](void* ud) noexcept {
+                return static_cast<Sm3dlCheats*>(ud)->TriggerCutsceneSkip();
+            };
+            localProvider.ConsumePlusWhileActive = true;
+            localProvider.HiddenUntilPressed = true;
+            localProvider.AccentRgba32 = StarboardCtr::kCutsceneSkipAccentWarmGold;
+            StarboardCtr::CutsceneSkipController ctrl;
+            auto fs = ctrl.Step(localProvider, {1.0, false, false, false});
+            Require(fs.Active && fs.Waiting && !fs.Visible && fs.ConsumePlus,
+                    "HiddenUntilPressed must stay invisible while idle yet consume +");
+            fs = ctrl.Step(localProvider, {1.05, false, true, false});
+            Require(fs.Visible && fs.HoldProgress > 0.0F && !fs.TriggeredThisFrame,
+                    "holding + must reveal WarmGold pill immediately");
+            for (int step = 1; step <= 10; ++step) {
+                fs = ctrl.Step(localProvider, {1.05 + step * 0.06, false, true, false});
+                if (fs.TriggeredThisFrame) {
+                    break;
+                }
+            }
+            Require(fs.TriggeredThisFrame && fs.TriggerAcceptedThisFrame && fs.Skipping,
+                    "holding + for 0.55s must trigger SM3DL cutscene skip");
+            Require(tickCinemaPlay() &&
+                    sim.Mem.GetU8(kDemoState + Sm3dlCutsceneSkip::kDemoStateIsDeadOff) == 1U &&
+                    sim.Mem.GetU16(sim.FileSlot1 + Sm3dlCutsceneSkip::kSaveFilePhotoBitsOff) == (1U << 1U),
+                    "controller trigger must execute skip and unlock PhotoWorldInterval01 (bit 1)");
+            sim.Mem.PutU8(kCinema + Sm3dlCutsceneSkip::kCinemaSceneAliveOff, 0U);
+            cheats.Update(sim.Mem, offCfg);
+            // Still holding + after cutscene exits: ConsumePlus stays true until + released.
+            fs = ctrl.Step(localProvider, {2.0, false, true, false});
+            Require(!fs.Active && fs.ConsumePlus, "still-held + must remain swallowed after skip finishes");
+            fs = ctrl.Step(localProvider, {2.1, false, false, false});
+            Require(!fs.Active && !fs.ConsumePlus, "releasing + after skip must release input latch");
+        }
+
+        // G. Out-of-line runtime provider (MakeSm3dlCheatsProvider + MakeSm3dlCutsceneSkipProvider).
+        {
+            SyntheticSm3dl sim(0U);
+            const auto& info = Sm3dlCheats::kKnownBuilds[0U];
+            const auto& cs = info.Cutscene;
+            const auto cheatProv = MakeSm3dlCheatsProvider();
+            const auto skipProv = MakeSm3dlCutsceneSkipProvider();
+            cheatProv.NoteStateRestored();
+
+            StarboardCtr::TitleCheatMemory memView{};
+            memView.Context = &sim.Mem;
+            memView.IsMappedFn = [](void* c, uint32_t a, size_t s) noexcept {
+                return static_cast<FakeMemory*>(c)->IsMapped(a, s);
+            };
+            memView.Read8Fn = [](void* c, uint32_t a, uint8_t* o) noexcept {
+                return static_cast<FakeMemory*>(c)->Read8(a, o);
+            };
+            memView.Read16Fn = [](void* c, uint32_t a, uint16_t* o) noexcept {
+                return static_cast<FakeMemory*>(c)->Read16(a, o);
+            };
+            memView.Read32Fn = [](void* c, uint32_t a, uint32_t* o) noexcept {
+                return static_cast<FakeMemory*>(c)->Read32(a, o);
+            };
+            memView.Write8Fn = [](void* c, uint32_t a, uint8_t v) noexcept {
+                return static_cast<FakeMemory*>(c)->Write8(a, v);
+            };
+            memView.Write16Fn = [](void* c, uint32_t a, uint16_t v) noexcept {
+                return static_cast<FakeMemory*>(c)->Write16(a, v);
+            };
+            memView.Write32Fn = [](void* c, uint32_t a, uint32_t v) noexcept {
+                return static_cast<FakeMemory*>(c)->Write32(a, v);
+            };
+            memView.WriteHostBytesFn = [](void* c, uint32_t a, std::span<const uint8_t> d) noexcept {
+                return static_cast<FakeMemory*>(c)->WriteHostBytes(a, d);
+            };
+
+            cheatProv.Update(memView);
+            Require(!cheatProv.ShouldUpdate() && !skipProv.QueryStatus(skipProv.UserData).Active,
+                    "runtime provider stays idle with all cheats off outside cutscenes");
+
+            const uint32_t kNk = 0x09810000U;
+            const uint32_t kCinema = 0x09810100U;
+            const uint32_t kDemo = 0x09810200U;
+            const uint32_t kDir = 0x09810300U;
+            const uint32_t kPhoto = 0x09810400U;
+            const uint32_t kPhotoName = 0x09810500U;
+            sim.Mem.MapRange(kNk, 0x10U);
+            sim.Mem.MapRange(kCinema, 0x50U);
+            sim.Mem.MapRange(kDemo, 0x40U);
+            sim.Mem.MapRange(kDir, 0x50U);
+            sim.Mem.MapRange(kPhoto, 0x50U);
+            putCString(sim.Mem, kPhotoName, "PhotoWorldInterval06");
+            sim.Mem.PutU32(kNk, kCinema);
+            sim.Mem.PutU32(kCinema, cs.CinemaSceneVtable);
+            sim.Mem.PutU8(kCinema + Sm3dlCutsceneSkip::kCinemaSceneAliveOff, 1U);
+            sim.Mem.PutU32(kCinema + Sm3dlCutsceneSkip::kCinemaSceneDemoStateOff, kDemo);
+            sim.Mem.PutU32(kDemo, cs.DemoWorldIntervalVtable);
+            sim.Mem.PutU32(kDemo + Sm3dlCutsceneSkip::kDemoStateDemoDirOff, kDir);
+            sim.Mem.PutU8(kDemo + Sm3dlCutsceneSkip::kDemoStateIsDeadOff, 0U);
+            sim.Mem.PutU32(kDir + Sm3dlCutsceneSkip::kDemoDirPhotoLayoutOff, kPhoto);
+            sim.Mem.PutU32(kPhoto, cs.PhotoLayoutVtable);
+            sim.Mem.PutU32(kPhoto + Sm3dlCutsceneSkip::kPhotoLayoutNameOff, kPhotoName);
+            sim.Mem.PutU16(sim.FileSlot1 + Sm3dlCutsceneSkip::kSaveFilePhotoBitsOff, 0U);
+
+            std::array<uint32_t, 16> regs{};
+            regs[1] = kNk;
+            StarboardCtr::TitleCheatGuestState gstate{regs.data()};
+            uint32_t nextPc = 0U;
+            Require(cheatProv.HandlesPc(Sm3dlCheats::kHookCinemaSceneNrvPlayPc) &&
+                    cheatProv.ExecuteHook(Sm3dlCheats::kHookCinemaSceneNrvPlayPc, gstate, memView, &nextPc) &&
+                    nextPc == cs.CinemaSceneNrvPlayOrigPc,
+                    "out-of-line provider ExecuteHook must handle kHookCinemaSceneNrvPlayPc");
+            Require(cheatProv.ShouldUpdate() &&
+                    skipProv.QueryStatus(skipProv.UserData).Active &&
+                    skipProv.QueryStatus(skipProv.UserData).Waiting,
+                    "active cutscene must keep ShouldUpdate() true and expose Active+Waiting via CutsceneSkipProvider");
+            Require(skipProv.TriggerSkip(skipProv.UserData),
+                    "CutsceneSkipProvider::TriggerSkip must accept active cutscene skip");
+            cheatProv.Update(memView);
+            Require(sim.Mem.GetU8(kDemo + Sm3dlCutsceneSkip::kDemoStateIsDeadOff) == 1U &&
+                    sim.Mem.GetU16(sim.FileSlot1 + Sm3dlCutsceneSkip::kSaveFilePhotoBitsOff) == (1U << 6U),
+                    "out-of-line provider Update must apply skip and unlock PhotoWorldInterval06 (bit 6)");
+            sim.Mem.PutU8(kCinema + Sm3dlCutsceneSkip::kCinemaSceneAliveOff, 0U);
+            cheatProv.Update(memView);
+            Require(!skipProv.QueryStatus(skipProv.UserData).Active && !cheatProv.ShouldUpdate(),
+                    "after CinemaScene exits, out-of-line provider must clear cutscene state and return to idle");
+            cheatProv.NoteStateRestored();
         }
     }
 

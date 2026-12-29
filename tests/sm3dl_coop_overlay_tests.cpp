@@ -791,15 +791,19 @@ int main() {
     overlayProvider.Shutdown();
 
     const auto titleHooks = Sm3dlSwitch::MakeSm3dlTitleHooks();
-    Check(titleHooks.CutsceneSkip.HiddenUntilPressed &&
+    Check(titleHooks.CutsceneSkip.Enabled() &&
+              titleHooks.CutsceneSkip.ConsumePlusWhileActive &&
+              titleHooks.CutsceneSkip.HiddenUntilPressed &&
               titleHooks.CutsceneSkip.AccentRgba32 == StarboardCtr::kCutsceneSkipAccentWarmGold &&
+              !titleHooks.CutsceneSkip.QueryStatus(titleHooks.CutsceneSkip.UserData).Active &&
+              !titleHooks.CutsceneSkip.TriggerSkip(titleHooks.CutsceneSkip.UserData) &&
               titleHooks.BootPrewarmTextures.size() == Sm3dlSwitch::kSm3dlBootPrewarmTextures.size() &&
               titleHooks.BootPrewarmTextures.size() == 160U &&
               titleHooks.BuildVirtualRomFsFiles == &Sm3dlSwitch::BuildSm3dlBootVirtualRomFsFiles &&
               titleHooks.PlanBootRomFsWarmRanges == &Sm3dlSwitch::PlanSm3dlBootRomFsWarmRanges &&
               titleHooks.GpuScaleForceWorldTextures &&
               titleHooks.GpuScaleForceLargeUnreplaced2d,
-          "SM3DL TitleHooks configures HiddenUntilPressed, WarmGold cutscene skip accent, 160 boot prewarm seeds, BuildSm3dlBootVirtualRomFsFiles, PlanSm3dlBootRomFsWarmRanges, and 4x world + 2D postcard ScaleForce");
+          "SM3DL TitleHooks enables CutsceneSkip (HiddenUntilPressed, WarmGold accent, idle-safe), 160 boot prewarm seeds, BuildSm3dlBootVirtualRomFsFiles, PlanSm3dlBootRomFsWarmRanges, and 4x world + 2D postcard ScaleForce");
     Check(titleHooks.Identity.GameFontArchive == "LocalizedData/EuEnglish/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[0] == "LocalizedData/UsEnglish/LayoutData/Font.szs" &&
               titleHooks.Identity.GameFontArchiveFallbacks[1] == "LocalizedData/CnSimpChinese/LayoutData/Font.szs" &&

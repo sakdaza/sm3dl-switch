@@ -71,6 +71,7 @@
 //
 // Unknown builds fail signature verification and are left untouched.
 
+#include "sm3dl_cutscene_skip.h"
 #include "starboard_build_signature.h"
 #include "starboard_title_hooks.h"
 
@@ -186,6 +187,7 @@ class Sm3dlCheats {
     static constexpr uint32_t kHookAnalogPostInputPc = 0xFFFF02A4U;
     static constexpr uint32_t kHookViewCtrlAreaIsInVolumePc = 0xFFFF02A8U;
     static constexpr uint32_t kHookViewCtrlAreaIsInVolumePostPc = 0xFFFF02ACU;
+    static constexpr uint32_t kHookCinemaSceneNrvPlayPc = 0xFFFF02B0U;
 
     // Global sticky ViewCtrlArea hysteresis (applied inside ClippingDirector::execute
     // -> ViewCtrlArea::update -> AreaObj::isInVolume across all stages).
@@ -348,6 +350,8 @@ class Sm3dlCheats {
         uint32_t AreaObjIsInVolumeOrigPc = 0U;
         uint32_t ViewCtrlAreaUpdateRetPc = 0U;
         uint32_t ClippingDirectorAfterViewCtrlPc = 0U;
+        // CinemaScene + DemoStateBase + PhotoLayout addresses for native cutscene skip.
+        Sm3dlCutsceneBuildAddresses Cutscene{};
     };
 
     static constexpr std::array<BuildInfo, 3> kKnownBuilds{{
@@ -449,6 +453,19 @@ class Sm3dlCheats {
             0x00337030U, // AreaObj::isInVolume
             0x001C2B54U, // ViewCtrlArea::update return PC after isInAreaPos
             0x001DC310U, // ClippingDirector::execute return PC after ViewCtrlArea::update
+            {
+                0x003D4944U, // CinemaScene primary vtable
+                0x003B193CU, // CinemaScene NrvPlay::vtable[0] (execute)
+                0x0034E350U, // CinemaScene NrvPlay::execute
+                0x003D035CU, // DemoWorldIntervalScene vtable
+                0x003CBB24U, // DemoOpeningScene vtable
+                0x003CED80U, // DemoLuigiLetterScene vtable
+                0x003CE688U, // DemoLastLetterScene vtable
+                0x003CBAFCU, // DemoEndRollScene vtable
+                0x003CEDA8U, // DemoLuigiRescueScene vtable
+                0x003C7E58U, // DemoStateDefault vtable
+                0x003C67D8U, // PhotoLayout primary vtable
+            },
         },
         // North America v0.3.0 (CTR-P-AREE): code 8 bytes lower, identical globals/vtables.
         {
@@ -548,6 +565,19 @@ class Sm3dlCheats {
             0x00337028U, // AreaObj::isInVolume (USA -8 delta)
             0x001C2B4CU, // ViewCtrlArea::update return PC after isInAreaPos
             0x001DC308U, // ClippingDirector::execute return PC after ViewCtrlArea::update
+            {
+                0x003D4944U, // CinemaScene primary vtable
+                0x003B193CU, // CinemaScene NrvPlay::vtable[0] (execute)
+                0x0034E348U, // CinemaScene NrvPlay::execute (USA -8 delta)
+                0x003D035CU, // DemoWorldIntervalScene vtable
+                0x003CBB24U, // DemoOpeningScene vtable
+                0x003CED80U, // DemoLuigiLetterScene vtable
+                0x003CE688U, // DemoLastLetterScene vtable
+                0x003CBAFCU, // DemoEndRollScene vtable
+                0x003CEDA8U, // DemoLuigiRescueScene vtable
+                0x003C7E58U, // DemoStateDefault vtable
+                0x003C67D8U, // PhotoLayout primary vtable
+            },
         },
         // Korea v0 (CTR-P-AREK), Taiwan v0 (CTR-P-AREW), and China v0 (CTR-N-JREC).
         {
@@ -647,6 +677,19 @@ class Sm3dlCheats {
             0x00335764U, // AreaObj::isInVolume
             0x001C32D4U, // ViewCtrlArea::update return PC after isInAreaPos
             0x001DCAECU, // ClippingDirector::execute return PC after ViewCtrlArea::update
+            {
+                0x003D3B7CU, // CinemaScene primary vtable
+                0x003B0B10U, // CinemaScene NrvPlay::vtable[0] (execute)
+                0x0034C8D0U, // CinemaScene NrvPlay::execute
+                0x003CF594U, // DemoWorldIntervalScene vtable
+                0x003CAD5CU, // DemoOpeningScene vtable
+                0x003CDFB8U, // DemoLuigiLetterScene vtable
+                0x003CD8C0U, // DemoLastLetterScene vtable
+                0x003CAD34U, // DemoEndRollScene vtable
+                0x003CDFE0U, // DemoLuigiRescueScene vtable
+                0x003C7088U, // DemoStateDefault vtable
+                0x003C5A08U, // PhotoLayout primary vtable
+            },
         },
     }};
 
@@ -661,7 +704,7 @@ class Sm3dlCheats {
                 b.CoinCollectKillSlot == 0U || b.PlayerControlSlot == 0U ||
                 b.AnalogPostInputSlot == 0U || b.AreaObjIsInVolumeSlot == 0U ||
                 b.AreaObjIsInVolumeOrigPc == 0U || b.ViewCtrlAreaUpdateRetPc == 0U ||
-                b.ClippingDirectorAfterViewCtrlPc == 0U) {
+                b.ClippingDirectorAfterViewCtrlPc == 0U || !b.Cutscene.Valid()) {
                 return false;
             }
         }
@@ -670,8 +713,18 @@ class Sm3dlCheats {
                kKnownBuilds[1].ViewCtrlAreaUpdateRetPc == kKnownBuilds[0].ViewCtrlAreaUpdateRetPc - 8U &&
                kKnownBuilds[1].ClippingDirectorAfterViewCtrlPc ==
                    kKnownBuilds[0].ClippingDirectorAfterViewCtrlPc - 8U &&
-               kKnownBuilds[2].AreaObjIsInVolumeSlot != kKnownBuilds[0].AreaObjIsInVolumeSlot;
-    }(), "every SM3DL build must define complete verified cheat and ViewCtrlArea addresses");
+               kKnownBuilds[2].AreaObjIsInVolumeSlot != kKnownBuilds[0].AreaObjIsInVolumeSlot &&
+               kKnownBuilds[1].Cutscene.CinemaSceneNrvPlaySlot ==
+                   kKnownBuilds[0].Cutscene.CinemaSceneNrvPlaySlot &&
+               kKnownBuilds[1].Cutscene.CinemaSceneNrvPlayOrigPc ==
+                   kKnownBuilds[0].Cutscene.CinemaSceneNrvPlayOrigPc - 8U &&
+               kKnownBuilds[1].Cutscene.CinemaSceneVtable ==
+                   kKnownBuilds[0].Cutscene.CinemaSceneVtable &&
+               kKnownBuilds[2].Cutscene.CinemaSceneNrvPlaySlot !=
+                   kKnownBuilds[0].Cutscene.CinemaSceneNrvPlaySlot &&
+               kKnownBuilds[2].Cutscene.CinemaSceneVtable !=
+                   kKnownBuilds[0].Cutscene.CinemaSceneVtable;
+    }(), "every SM3DL build must define complete verified cheat, ViewCtrlArea, and cutscene skip addresses");
 
     struct StageInfo {
         bool InCourse = false;
@@ -697,6 +750,7 @@ class Sm3dlCheats {
         bool InvincibleHookPatched = false;
         bool AnalogMovementHookPatched = false;
         bool ViewCtrlAreaHookPatched = false;
+        bool CutsceneSkipHookPatched = false;
         uint64_t LivesWrites = 0;
         uint64_t TimerWrites = 0;
         uint64_t TimerHideToggles = 0;
@@ -713,6 +767,21 @@ class Sm3dlCheats {
     };
 
     [[nodiscard]] const Stats& GetStats() const noexcept { return mStats; }
+    [[nodiscard]] const Sm3dlCutsceneSkip::Stats& GetCutsceneSkipStats() const noexcept {
+        return mCutsceneSkip.GetStats();
+    }
+    [[nodiscard]] StarboardCtr::CutsceneSkipStatus QueryCutsceneSkipStatus() const noexcept {
+        return mCutsceneSkip.QueryStatus();
+    }
+    [[nodiscard]] bool TriggerCutsceneSkip() noexcept {
+        return mCutsceneSkip.TriggerSkip();
+    }
+    [[nodiscard]] bool HasActiveCutscene() const noexcept {
+        return mCutsceneSkip.HasActiveCutscene();
+    }
+    void ResetCutsceneSkipState() noexcept {
+        mCutsceneSkip.Reset();
+    }
     [[nodiscard]] const StageInfo& GetLastStageInfo() const noexcept { return mLastStageInfo; }
     [[nodiscard]] bool HasPendingStagePoll() const noexcept {
         return mStagePollPending && mStats.SignatureMatches;
@@ -739,7 +808,8 @@ class Sm3dlCheats {
 
     [[nodiscard]] bool HasPatchedHooks() const noexcept {
         return mStats.StageInitHookPatched || mStats.CoinCollectKillHookPatched ||
-               mStats.ViewCtrlAreaHookPatched || HasActiveGameplayHooks();
+               mStats.ViewCtrlAreaHookPatched || mStats.CutsceneSkipHookPatched ||
+               HasActiveGameplayHooks();
     }
 
     [[nodiscard]] bool HasActiveGameplayHooks() const noexcept {
@@ -781,6 +851,8 @@ class Sm3dlCheats {
         mStats.InvincibleHookPatched = false;
         mStats.AnalogMovementHookPatched = false;
         mStats.ViewCtrlAreaHookPatched = false;
+        mStats.CutsceneSkipHookPatched = false;
+        mCutsceneSkip.Reset();
         mBuild = nullptr;
         mLatchedTimerTicks = 0;
         mActiveReserveItem = 0U;
@@ -823,7 +895,7 @@ class Sm3dlCheats {
     }
 
     [[nodiscard]] bool HandlesPc(uint32_t pc) const noexcept {
-        return pc >= kStageInitPrePc && pc <= kHookViewCtrlAreaIsInVolumePostPc && (pc & 3U) == 0U;
+        return pc >= kStageInitPrePc && pc <= kHookCinemaSceneNrvPlayPc && (pc & 3U) == 0U;
     }
 
     template <typename Memory>
@@ -871,6 +943,7 @@ class Sm3dlCheats {
         if (!EnsureSignatureChecked(memory) || mBuild == nullptr) {
             mStagePollPending = false;
             mIdleStagePollTicks = 0U;
+            mCutsceneSkip.Reset();
             return;
         }
         const bool stagePollDue = mStagePollPending;
@@ -878,9 +951,15 @@ class Sm3dlCheats {
             mStagePollPending = false;
             mIdleStagePollTicks = 0U;
         }
+        if (mCutsceneSkip.HasActiveCutscene()) {
+            uint32_t activeFile = 0U;
+            (void)ResolveActiveSaveFile(memory, activeFile);
+            mCutsceneSkip.Update(memory, mBuild->Cutscene, activeFile);
+        }
         if (!config.AnyEnabled() && !HasActiveGameplayHooks() && !mTimerRestorePending &&
             mStats.StageInitHookPatched &&
-            (mBuild->AreaObjIsInVolumeSlot == 0U || mStats.ViewCtrlAreaHookPatched)) {
+            (mBuild->AreaObjIsInVolumeSlot == 0U || mStats.ViewCtrlAreaHookPatched) &&
+            (mBuild->Cutscene.CinemaSceneNrvPlaySlot == 0U || mStats.CutsceneSkipHookPatched)) {
             if (stagePollDue) {
                 (void)ObserveStageTransition(memory);
             }
@@ -1085,6 +1164,14 @@ class Sm3dlCheats {
             if (nextPc != nullptr) *nextPc = target;
             return true;
         };
+
+        // --- CinemaScene::NrvPlay::execute (native cutscene skip) ---
+        if (pc == kHookCinemaSceneNrvPlayPc) {
+            uint32_t activeFile = 0U;
+            (void)ResolveActiveSaveFile(memory, activeFile);
+            mCutsceneSkip.OnCinemaSceneNrvPlay(memory, mBuild->Cutscene, activeFile, state.r[1]);
+            return branchTo(mBuild->Cutscene.CinemaSceneNrvPlayOrigPc);
+        }
 
         // --- AreaObj::isInVolume (global sticky ViewCtrlArea hysteresis) ---
         // Inside ClippingDirector::execute -> ViewCtrlArea::update -> isInAreaPos,
@@ -2283,6 +2370,27 @@ class Sm3dlCheats {
         return true;
     }
 
+    template <typename Memory>
+    bool ResolveActiveSaveFile(Memory& memory, uint32_t& outActiveFile) const noexcept {
+        outActiveFile = 0U;
+        uint32_t gameSys = 0U;
+        uint32_t holder = 0U;
+        uint32_t fileArray = 0U;
+        uint32_t slot = 0U;
+        if (!ResolveGameSystem(memory, gameSys) ||
+            !ReadU32(memory, gameSys + 0x20U, holder) || !IsValidHeapPtr(holder) ||
+            !ReadU32(memory, holder + 0x04U, fileArray) || !IsValidHeapPtr(fileArray) ||
+            !ReadU32(memory, holder + 0x08U, slot) || slot >= kMaxSaveSlots) {
+            return false;
+        }
+        const uint32_t candidate = fileArray + slot * kFileStride;
+        if (!memory.IsMapped(candidate, kFileStride)) {
+            return false;
+        }
+        outActiveFile = candidate;
+        return true;
+    }
+
     template <typename Memory, size_t N>
     static void ReadGuestCString(Memory& memory, uint32_t addr,
                                  std::array<char, N>& out) noexcept {
@@ -2733,6 +2841,8 @@ class Sm3dlCheats {
             mStats.StageInitHookPatched == wantStageHook &&
             mStats.CoinCollectKillHookPatched == wantStageHook &&
             (mBuild->AreaObjIsInVolumeSlot == 0U || mStats.ViewCtrlAreaHookPatched == wantStageHook) &&
+            (mBuild->Cutscene.CinemaSceneNrvPlaySlot == 0U ||
+             mStats.CutsceneSkipHookPatched == wantStageHook) &&
             mStats.ReserveDropHookPatched == wantDropHook &&
             mStats.TimerLayoutHookPatched == wantTimerHook &&
             mStats.StageResultHookPatched == wantStageResultHook &&
@@ -2759,6 +2869,14 @@ class Sm3dlCheats {
                                mStats.ViewCtrlAreaHookPatched);
         } else {
             mStats.ViewCtrlAreaHookPatched = false;
+        }
+        if (mBuild->Cutscene.CinemaSceneNrvPlaySlot != 0U) {
+            PatchSlotIfMatched(memory, mBuild->Cutscene.CinemaSceneNrvPlaySlot,
+                               mBuild->Cutscene.CinemaSceneNrvPlayOrigPc,
+                               kHookCinemaSceneNrvPlayPc, wantStageHook,
+                               mStats.CutsceneSkipHookPatched);
+        } else {
+            mStats.CutsceneSkipHookPatched = false;
         }
         PatchSlotIfMatched(memory, mBuild->KinokoAppearFromStockSlot, mBuild->KinokoAppearFromStockPc,
                            kReserveDropPrePc, wantDropHook, mStats.ReserveDropHookPatched);
@@ -2996,6 +3114,7 @@ class Sm3dlCheats {
     std::atomic<bool> mSuppressGameplayHaptics{false};
     std::atomic<uint64_t> mRepeatStarMedalSeq{0U};
     std::atomic<uint64_t> mRepeatStarMedalEvent{0U};
+    Sm3dlCutsceneSkip mCutsceneSkip{};
 };
 
 inline constexpr std::array<StarboardCtr::TitleCheatOption, 3> kSm3dlFreezeTimerOptions{{

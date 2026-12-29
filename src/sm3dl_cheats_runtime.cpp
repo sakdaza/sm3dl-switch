@@ -62,7 +62,7 @@ StarboardCtr::TitleCheatsProvider MakeSm3dlCheatsProvider() noexcept {
         const auto& st = detail::CheatsState();
         return !st.Engine.GetStats().SignatureChecked ||
                st.Config.AnyEnabled() || st.Engine.HasActiveGameplayHooks() ||
-               st.Engine.HasPendingStagePoll();
+               st.Engine.HasActiveCutscene() || st.Engine.HasPendingStagePoll();
     };
     provider.ResetIdleState = []() noexcept {
         detail::CheatsState().Engine.NoteIdleTick();
@@ -93,6 +93,20 @@ StarboardCtr::TitleCheatsProvider MakeSm3dlCheatsProvider() noexcept {
     provider.CurrentStageName = []() noexcept -> const char* {
         return detail::CheatsState().Engine.CurrentStageName();
     };
+    return provider;
+}
+
+StarboardCtr::CutsceneSkipProvider MakeSm3dlCutsceneSkipProvider() noexcept {
+    StarboardCtr::CutsceneSkipProvider provider{};
+    provider.QueryStatus = [](void*) noexcept -> StarboardCtr::CutsceneSkipStatus {
+        return detail::CheatsState().Engine.QueryCutsceneSkipStatus();
+    };
+    provider.TriggerSkip = [](void*) noexcept -> bool {
+        return detail::CheatsState().Engine.TriggerCutsceneSkip();
+    };
+    provider.ConsumePlusWhileActive = true;
+    provider.HiddenUntilPressed = true;
+    provider.AccentRgba32 = StarboardCtr::kCutsceneSkipAccentWarmGold;
     return provider;
 }
 
