@@ -65,7 +65,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/switch-nro-out/uam
-          key: switch-uam-${{ hashFiles('deps/starboard-ctr/kit/Containerfile', 'deps/starboard-ctr/tools/sm3dl/uam/fetch-uam.sh', 'deps/starboard-ctr/tools/sm3dl/uam/uam-switch-library.patch') }}
+          key: switch-uam-${{ hashFiles('deps/starboard-ctr/kit/Containerfile', 'deps/starboard-ctr/tools/sm3dl/uam/fetch-uam.sh', 'deps/starboard-ctr/tools/sm3dl/uam/uam-switch-library.patch', 'deps/starboard-ctr/tools/sm3dl/uam/uam-switch-perf.patch') }}
 
       - name: Cache Switch C/C++ ccache
         uses: actions/cache@v4
