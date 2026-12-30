@@ -103,10 +103,20 @@ struct Sm3dlCheatConfig {
     // vector (+0x1C) into the active move vector (+0x10) right after input update.
     bool AnalogMovement = false;
     bool Invincible = false;
+    bool MaxLives1110 = false;
+    uint8_t MoonJump = 0U;         // 0=off, 1=Gentle, 2=High
+    uint8_t HighJump = 0U;         // 0=off, 1=1.3x, 2=1.6x, 3=2.0x
+    uint8_t LowGravity = 0U;       // 0=off, 1=Light, 2=Moon
+    bool HoverGlide = false;
+    uint8_t SpeedBoost = 0U;       // 0=off, 1=1.3x, 2=1.6x, 3=2.0x
+    bool WalkThroughWalls = false;
+    uint8_t ForceFigure = 0U;      // 0=off, 1=Super, 2=Fire, 3=Tanooki, 4=Boomerang, 5=Statue, 6=White Tanooki
 
     [[nodiscard]] constexpr bool AnyEnabled() const noexcept {
-        return InfiniteLives || FreezeTimer || HideTimer || ReserveItem != 0U ||
-               AlwaysShowCoins || AnalogMovement || Invincible;
+        return InfiniteLives || MaxLives1110 || FreezeTimer || HideTimer || ReserveItem != 0U ||
+               AlwaysShowCoins || AnalogMovement || Invincible || MoonJump != 0U ||
+               HighJump != 0U || LowGravity != 0U || HoverGlide || SpeedBoost != 0U ||
+               WalkThroughWalls || ForceFigure != 0U;
     }
 };
 
@@ -1086,7 +1096,203 @@ class Sm3dlCheats {
             }
         }
         if (!config.AnyEnabled()) {
+            if (mNoCollideForced && IsValidHeapPtr(mNoCollideActor)) {
+                uint32_t w = 0U;
+                if (ReadU32(memory, mNoCollideActor + 0x54U, w)) {
+                    (void)WriteU32(memory, mNoCollideActor + 0x54U, w & ~(0xFFU << 16U));
+                }
+            }
+            mNoCollideForced = false;
+            mNoCollideActor = 0U;
+            mLastPhysPlayer = 0U;
+            mPrevPlayerVy = 0.0F;
             return;
+        }
+
+        if (config.MaxLives1110 && activeFile != 0U) {
+            int16_t lives = 0;
+            if (ReadS16(memory, activeFile + 0x3EU, lives) &&
+                lives >= 0 && lives < kMaxLives) {
+                if (WriteS16(memory, activeFile + 0x3EU, kMaxLives)) {
+                    ++mStats.LivesWrites;
+                }
+            }
+        }
+
+        // --- Native Player Physics & Suit Cheats ---
+        {
+            const bool wantPhys = config.MoonJump != 0U || config.HighJump != 0U ||
+                                  config.LowGravity != 0U || config.HoverGlide ||
+                                  config.SpeedBoost != 0U || config.WalkThroughWalls ||
+                                  config.ForceFigure != 0U;
+            auto restoreNoCollide = [&]() noexcept {
+                if (mNoCollideForced && IsValidHeapPtr(mNoCollideActor)) {
+                    uint32_t w = 0U;
+                    if (ReadU32(memory, mNoCollideActor + 0x54U, w)) {
+                        (void)WriteU32(memory, mNoCollideActor + 0x54U, w & ~(0xFFU << 16U));
+                    }
+                }
+                mNoCollideForced = false;
+                mNoCollideActor = 0U;
+            };
+
+            if (!hasScene || inCourse == 0 || !wantPhys) {
+                if (mNoCollideForced) {
+                    restoreNoCollide();
+                }
+                mLastPhysPlayer = 0U;
+                mPrevPlayerVy = 0.0F;
+            } else {
+                uint32_t appPtr = 0U;
+                uint32_t player = 0U;
+                uint32_t deadWord = 0U;
+                const bool playerValid =
+                    ReadU32(memory, mBuild->AppGlobalPtr, appPtr) && IsValidHeapPtr(appPtr) &&
+                    ReadU32(memory, appPtr + 0x5CU, player) && IsValidHeapPtr(player) &&
+                    ReadU32(memory, player + 0x54U, deadWord) && ((deadWord & 0xFFU) == 0U);
+
+                if (!playerValid) {
+                    if (mNoCollideForced) {
+                        restoreNoCollide();
+                    }
+                    mLastPhysPlayer = 0U;
+                    mPrevPlayerVy = 0.0F;
+                } else {
+                    if (mNoCollideForced && mNoCollideActor != player) {
+                        restoreNoCollide();
+                    }
+                    if (mLastPhysPlayer != player) {
+                        mLastPhysPlayer = player;
+                        mPrevPlayerVy = 0.0F;
+                    }
+
+                    const uint32_t ctrlMgrGlobal =
+                        (mBuild->AppGlobalPtr == 0x003E8D30U) ? 0x003E90B8U : 0x003E26BCU;
+                    uint32_t ctrlMgr = 0U, ctrlArr = 0U, ctrl0 = 0U, holdBits = 0U;
+                    float stickX = 0.0F, stickY = 0.0F;
+                    if (ReadU32(memory, ctrlMgrGlobal, ctrlMgr) && IsValidHeapPtr(ctrlMgr) &&
+                        ReadU32(memory, ctrlMgr + 0xD8U, ctrlArr) && IsValidHeapPtr(ctrlArr) &&
+                        ReadU32(memory, ctrlArr, ctrl0) && IsValidHeapPtr(ctrl0)) {
+                        (void)ReadU32(memory, ctrl0 + 0x110U, holdBits);
+                        uint32_t sxRaw = 0U, syRaw = 0U;
+                        if (ReadU32(memory, ctrl0 + 0x11CU, sxRaw) && ReadU32(memory, ctrl0 + 0x120U, syRaw)) {
+                            const float sx = std::bit_cast<float>(sxRaw);
+                            const float sy = std::bit_cast<float>(syRaw);
+                            if (std::isfinite(sx) && std::isfinite(sy)) {
+                                stickX = sx;
+                                stickY = sy;
+                            }
+                        }
+                    }
+
+                    const bool jumpHeld = (holdBits & 0x3U) != 0U;
+                    const bool rHeld    = (holdBits & 0x4000U) != 0U;
+
+                    uint32_t pose = 0U, stateHolder = 0U, prop = 0U;
+                    const bool hasPose = ReadU32(memory, player + 0x14U, pose) && IsValidHeapPtr(pose);
+                    const bool hasHolder = ReadU32(memory, player + 0x74U, stateHolder) && IsValidHeapPtr(stateHolder);
+                    const bool hasProp = hasHolder && ReadU32(memory, stateHolder, prop) && IsValidHeapPtr(prop);
+
+                    if (config.ForceFigure >= 1U && config.ForceFigure <= 6U && hasHolder) {
+                        static constexpr uint32_t kDesiredFigures[7] = {0U, 0U, 2U, 3U, 4U, 5U, 6U};
+                        const uint32_t targetFig = kDesiredFigures[config.ForceFigure];
+                        uint32_t figDir = 0U, curFig = 0U, chgWord = 0U;
+                        if (ReadU32(memory, stateHolder + 0x40U, figDir) && IsValidHeapPtr(figDir) &&
+                            ReadU32(memory, figDir, curFig) && curFig <= 6U && curFig != targetFig &&
+                            ReadU32(memory, figDir + 0x10U, chgWord)) {
+                            (void)WriteU32(memory, figDir + 0x04U, targetFig);
+                            (void)WriteU32(memory, figDir + 0x10U, (chgWord & ~0xFFU) | 1U);
+                        }
+                    }
+
+                    const bool wtwActive = config.WalkThroughWalls && rHeld;
+                    if (wtwActive) {
+                        uint32_t ncWord = 0U;
+                        if (ReadU32(memory, player + 0x54U, ncWord)) {
+                            (void)WriteU32(memory, player + 0x54U, (ncWord & ~(0xFFU << 16U)) | (1U << 16U));
+                            mNoCollideForced = true;
+                            mNoCollideActor = player;
+                        }
+                    } else if (mNoCollideForced) {
+                        restoreNoCollide();
+                    }
+
+                    if (hasProp || hasPose) {
+                        const uint32_t velBase = hasProp ? (prop + 0x24U) : (pose + 0x28U);
+                        uint32_t vxR = 0U, vyR = 0U, vzR = 0U;
+                        if (ReadU32(memory, velBase, vxR) &&
+                            ReadU32(memory, velBase + 4U, vyR) &&
+                            ReadU32(memory, velBase + 8U, vzR)) {
+                            float vx = std::bit_cast<float>(vxR);
+                            float vy = std::bit_cast<float>(vyR);
+                            float vz = std::bit_cast<float>(vzR);
+                            if (std::isfinite(vx) && std::isfinite(vy) && std::isfinite(vz)) {
+                                float newVx = vx, newVy = vy, newVz = vz;
+                                bool velChanged = false;
+
+                                if (config.MoonJump != 0U && jumpHeld) {
+                                    newVy = (config.MoonJump == 1U) ? 15.0F : 23.0F;
+                                    velChanged = true;
+                                } else {
+                                    if (config.HighJump != 0U && mPrevPlayerVy <= 3.0F && vy > 8.0F && vy < 30.0F) {
+                                        static constexpr float kJumpMult[4] = {1.0F, 1.22F, 1.42F, 1.65F};
+                                        const uint8_t ji = config.HighJump <= 3U ? config.HighJump : uint8_t{3U};
+                                        newVy = vy * kJumpMult[ji];
+                                        velChanged = true;
+                                    }
+                                    if (config.LowGravity != 0U && newVy < 16.0F && newVy > -28.0F && std::fabs(newVy) > 0.05F) {
+                                        const float lift = (config.LowGravity == 1U) ? 0.45F : 0.82F;
+                                        const float maxFall = (config.LowGravity == 1U) ? -9.0F : -4.5F;
+                                        newVy = std::max(maxFall, newVy + lift);
+                                        velChanged = true;
+                                    }
+                                    if (config.HoverGlide && jumpHeld && newVy < -0.25F) {
+                                        newVy = 0.0F;
+                                        velChanged = true;
+                                    }
+                                    if (wtwActive && newVy < 0.0F) {
+                                        newVy = 0.0F;
+                                        velChanged = true;
+                                    }
+                                }
+
+                                if (config.SpeedBoost != 0U && std::hypot(stickX, stickY) > 0.25F) {
+                                    const float horiz = std::hypot(vx, vz);
+                                    if (horiz > 1.5F && horiz < 36.0F) {
+                                        static constexpr float kSpdMult[4] = {1.0F, 1.28F, 1.55F, 1.90F};
+                                        static constexpr float kSpdCap[4]  = {15.0F, 18.5F, 23.0F, 29.0F};
+                                        const uint8_t si = config.SpeedBoost <= 3U ? config.SpeedBoost : uint8_t{3U};
+                                        const float target = std::min(kSpdCap[si], horiz * kSpdMult[si]);
+                                        if (target > horiz + 0.05F) {
+                                            const float scale = target / horiz;
+                                            newVx = vx * scale;
+                                            newVz = vz * scale;
+                                            velChanged = true;
+                                        }
+                                    }
+                                }
+
+                                if (velChanged) {
+                                    const uint32_t outX = std::bit_cast<uint32_t>(newVx);
+                                    const uint32_t outY = std::bit_cast<uint32_t>(newVy);
+                                    const uint32_t outZ = std::bit_cast<uint32_t>(newVz);
+                                    if (hasProp) {
+                                        (void)WriteU32(memory, prop + 0x24U, outX);
+                                        (void)WriteU32(memory, prop + 0x28U, outY);
+                                        (void)WriteU32(memory, prop + 0x2CU, outZ);
+                                    }
+                                    if (hasPose) {
+                                        (void)WriteU32(memory, pose + 0x28U, outX);
+                                        (void)WriteU32(memory, pose + 0x2CU, outY);
+                                        (void)WriteU32(memory, pose + 0x30U, outZ);
+                                    }
+                                }
+                                mPrevPlayerVy = newVy;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if (config.InfiniteLives && activeFile != 0U) {
@@ -2963,6 +3169,11 @@ class Sm3dlCheats {
     }
 
     template <typename Memory>
+    static bool WriteU32(Memory& memory, uint32_t addr, uint32_t value) noexcept {
+        return WriteS32(memory, addr, static_cast<int32_t>(value));
+    }
+
+    template <typename Memory>
     static bool WriteS32(Memory& memory, uint32_t addr, int32_t value) noexcept {
         return WriteHostU32(memory, addr, std::bit_cast<uint32_t>(value));
     }
@@ -3103,6 +3314,10 @@ class Sm3dlCheats {
     uint32_t mIdleStagePollTicks = 0U;
     bool mStagePollPending = false;
     uint32_t mLastHookWantMask = 0xFFFFFFFFU;
+    uint32_t mLastPhysPlayer = 0U;
+    float mPrevPlayerVy = 0.0F;
+    bool mNoCollideForced = false;
+    uint32_t mNoCollideActor = 0U;
     bool mLastStageInCourse = false;
     int32_t mLastStageCourseIndex = -1;
     std::array<char, 64> mLastStageName{};
@@ -3140,7 +3355,36 @@ inline constexpr std::array<StarboardCtr::TitleCheatOption, 2> kSm3dlAnalogMovem
     {"Full 360", std::string_view("1")},
 }};
 
-inline constexpr std::array<StarboardCtr::TitleCheatRowSpec, 6> kSm3dlCheatRows{{
+inline constexpr std::array<StarboardCtr::TitleCheatOption, 3> kSm3dlMoonJumpOptions{{
+    {"Off", std::nullopt},
+    {"Gentle", std::string_view("1")},
+    {"High", std::string_view("2")},
+}};
+
+inline constexpr std::array<StarboardCtr::TitleCheatOption, 4> kSm3dlScaleOptions{{
+    {"Off", std::nullopt},
+    {"1.3x", std::string_view("1")},
+    {"1.6x", std::string_view("2")},
+    {"2.0x", std::string_view("3")},
+}};
+
+inline constexpr std::array<StarboardCtr::TitleCheatOption, 3> kSm3dlLowGravityOptions{{
+    {"Off", std::nullopt},
+    {"Light", std::string_view("1")},
+    {"Moon", std::string_view("2")},
+}};
+
+inline constexpr std::array<StarboardCtr::TitleCheatOption, 7> kSm3dlForceFigureOptions{{
+    {"Off", std::nullopt},
+    {"Super", std::string_view("1")},
+    {"Fire", std::string_view("2")},
+    {"Tanooki", std::string_view("3")},
+    {"Boomerang", std::string_view("4")},
+    {"Statue", std::string_view("5")},
+    {"White Tanooki", std::string_view("6")},
+}};
+
+inline constexpr std::array<StarboardCtr::TitleCheatRowSpec, 14> kSm3dlCheatRows{{
     {"always_show_coins", "always_show_coins", "SM3DL_ALWAYS_SHOW_COINS", "Always show coins",
      "Keep the coin counter visible in courses", {}, "Display"},
     {"analog_movement", "analog_movement", "SM3DL_ANALOG_MOVEMENT", "Analog movement",
@@ -3154,6 +3398,22 @@ inline constexpr std::array<StarboardCtr::TitleCheatRowSpec, 6> kSm3dlCheatRows{
      "Keep this item continuously available in the reserve slot", kSm3dlReserveItemOptions},
     {"cheat_invincible", "cheat_invincible", "SM3DL_CHEAT_INVINCIBLE", "Invincible",
      "Ignore enemy and spike damage (pits and lava still kill)", {}},
+    {"cheat_max_lives", "cheat_max_lives", "SM3DL_CHEAT_MAX_LIVES", "1110 lives (3 Crowns)",
+     "Keep your lives at maximum 1110 (3 crowns)", {}},
+    {"cheat_moon_jump", "cheat_moon_jump", "SM3DL_CHEAT_MOON_JUMP", "Moon Jump",
+     "Hold Jump (A/B) anytime to fly upward", kSm3dlMoonJumpOptions},
+    {"cheat_high_jump", "cheat_high_jump", "SM3DL_CHEAT_HIGH_JUMP", "High Jump",
+     "Boost normal jump height", kSm3dlScaleOptions},
+    {"cheat_low_gravity", "cheat_low_gravity", "SM3DL_CHEAT_LOW_GRAVITY", "Low Gravity",
+     "Floatier jumps and slower falling speed", kSm3dlLowGravityOptions},
+    {"cheat_hover_glide", "cheat_hover_glide", "SM3DL_CHEAT_HOVER_GLIDE", "Hover Glide",
+     "Hold Jump (A/B) while falling to glide level without dropping", {}},
+    {"cheat_speed_boost", "cheat_speed_boost", "SM3DL_CHEAT_SPEED_BOOST", "Super Speed",
+     "Increase Mario's horizontal running speed", kSm3dlScaleOptions},
+    {"cheat_walk_walls", "cheat_walk_walls", "SM3DL_CHEAT_WALK_WALLS", "Walk Through Walls",
+     "Hold R/ZR to disable wall collision while staying level", {}},
+    {"cheat_force_figure", "cheat_force_figure", "SM3DL_CHEAT_FORCE_FIGURE", "Force Power-Up",
+     "Switch Mario/Luigi's power-up suit immediately in courses", kSm3dlForceFigureOptions},
 }};
 
 namespace detail {
