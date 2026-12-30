@@ -19,7 +19,10 @@ namespace Sm3dlSwitch {
 namespace {
 
 struct Sm3dlCoopRuntimeState {
-    Sm3dlCoopRuntimeState() noexcept { Engine.SetEnabled(false); }
+    Sm3dlCoopRuntimeState() noexcept {
+        Engine.SetEnabled(false);
+        Engine.SetPort1(sm3dl::coop::Port1Frame{0U, 0.0F, 0.0F, false, false, false});
+    }
     sm3dl::coop::CoopHooks Engine{};
     sm3dl::coop::CoopProbe Probe{};
     bool ProbeChecked = false;
@@ -37,17 +40,22 @@ struct Sm3dlCoopRuntimeState {
 };
 
 inline uint32_t PackHudFastFlags(const sm3dl::coop::CoopHudSnapshot& snap) noexcept {
+    const Sm3dlCoopHudFastFlags f = Sm3dlCoopFastFlagsFromSnapshot(snap);
     uint32_t bits = 0U;
-    if (snap.Enabled) bits |= (1U << 0U);
-    if (snap.InCourse) bits |= (1U << 1U);
-    if (snap.HudInPlay) bits |= (1U << 2U);
-    if (snap.CamValid) bits |= (1U << 3U);
-    if (snap.InPause) bits |= (1U << 4U);
-    if (snap.InMap) bits |= (1U << 5U);
-    if (snap.Port1Joined) bits |= (1U << 6U);
-    if (snap.Port1Connected) bits |= (1U << 7U);
-    if (snap.SitsOut) bits |= (1U << 8U);
-    if (snap.P2Luigi) bits |= (1U << 9U);
+    if (f.Enabled) bits |= (1U << 0U);
+    if (f.InCourse) bits |= (1U << 1U);
+    if (f.HudInPlay) bits |= (1U << 2U);
+    if (f.CamValid) bits |= (1U << 3U);
+    if (f.InPause) bits |= (1U << 4U);
+    if (f.InMap) bits |= (1U << 5U);
+    if (f.Port1Joined) bits |= (1U << 6U);
+    if (f.Port1Connected) bits |= (1U << 7U);
+    if (f.SitsOut) bits |= (1U << 8U);
+    if (f.P2Luigi) bits |= (1U << 9U);
+    if (f.HasBubble) bits |= (1U << 10U);
+    if (f.SameChar) bits |= (1U << 11U);
+    if (f.NearOffscreenRisk) bits |= (1U << 12U);
+    bits |= (static_cast<uint32_t>(f.PopBurstSeq16) << 16U);
     return bits;
 }
 
@@ -222,6 +230,10 @@ Sm3dlCoopHudFastFlags Sm3dlCoopReadHudFastFlags() noexcept {
     out.Port1Connected = (bits & (1U << 7U)) != 0U;
     out.SitsOut = (bits & (1U << 8U)) != 0U;
     out.P2Luigi = (bits & (1U << 9U)) != 0U;
+    out.HasBubble = (bits & (1U << 10U)) != 0U;
+    out.SameChar = (bits & (1U << 11U)) != 0U;
+    out.NearOffscreenRisk = (bits & (1U << 12U)) != 0U;
+    out.PopBurstSeq16 = static_cast<uint16_t>((bits >> 16U) & 0xFFFFU);
     return out;
 }
 
@@ -298,7 +310,7 @@ void Sm3dlCoopUpdate(const StarboardCtr::TitleCheatMemory& memory) noexcept {
     s.Engine.Update(mem);
     SyncCoopExtraPorts(s);
     const auto& next = s.Engine.HudSnapshot();
-    if (next.FrameSeq != s.LastPublishedHudSeq || !next.InCourse) {
+    if (next.FrameSeq != s.LastPublishedHudSeq || (!next.InCourse && s.HasVisCurr)) {
         const std::lock_guard<std::mutex> lock(s.HudLock);
         s.LatestHudSnapshot = next;
         s.LastPublishedHudSeq = next.FrameSeq;

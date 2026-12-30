@@ -423,6 +423,21 @@ class CoopHooks {
     };
     static_assert(kCount <= 128U, "co-op PC range holds 128 PCs");
     static constexpr std::size_t kSlotCount = 57U;
+    static constexpr std::size_t kStandbySlotCount = 6U;
+    static constexpr std::size_t kActive2pSlotCount = kSlotCount - kStandbySlotCount;
+
+    [[nodiscard]] static constexpr bool IsStandbySlotIndex(std::size_t idx) noexcept {
+        // Minimal Standby tier needed while coop_enabled=1 with P2 unjoined:
+        //   0: CtrlUpdate        (kV1: polls P2 pad and promotes Active-2P on join)
+        //   2: PlayerInit        (kV3: spawns hidden P2 actor/shadow at course entry)
+        //   3: PlayerMovement    (kV4: P1 idle fast-path, P2 wake-up, post-load relearn)
+        //   8: StageSceneDelete  (kV8: cleans up SceneHeap resource category on exit)
+        //  21: PlayerModelAppear (kMapAppear: spawns hidden World Map P2 partner)
+        //  23: CourseSelectDtor  (kMapDtor: cleans up World Map resource category on exit)
+        // All other 51 slots remain unpatched until P2 joins or active 2P state exists,
+        // eliminating solo AOT block-chain exits across all hot actor/camera/audio hooks.
+        return idx == 0U || idx == 2U || idx == 3U || idx == 8U || idx == 21U || idx == 23U;
+    }
 
     using Port1Source = Port1Frame (*)(void* context) noexcept;
     using EventCallback = void (*)(CoopEvent event, void* context) noexcept;
@@ -436,6 +451,7 @@ class CoopHooks {
             ProcessRestore(memory);
         }
         if (mInstalled) {
+            SyncActive2pSlots(memory);
             return true;
         }
         mBuild = DetectBuild(memory);
@@ -451,7 +467,7 @@ class CoopHooks {
         const auto specs = Specs();
         std::size_t applied = 0;
         for (; applied < specs.size(); ++applied) {
-            if (specs[applied].Slot == 0U) {
+            if (!IsStandbySlotIndex(applied) || specs[applied].Slot == 0U) {
                 continue;
             }
             if (sc::ApplySlotPatch(memory, specs[applied]) != sc::SlotState::Patched) {
@@ -460,7 +476,7 @@ class CoopHooks {
         }
         if (applied != specs.size()) {
             for (std::size_t i = 0; i < applied; ++i) {
-                if (specs[i].Slot != 0U) {
+                if (IsStandbySlotIndex(i) && specs[i].Slot != 0U) {
                     (void)sc::RevertSlotPatch(memory, specs[i]);
                 }
             }
@@ -468,7 +484,20 @@ class CoopHooks {
             return false;
         }
         mInstalled = true;
+        mActive2pInstalled = false;
         ApplyCapacityPatches(memory);
+        if (WantActive2pSlots() && !InstallActive2pSlots(memory)) {
+            RevertCapacityPatches(memory);
+            for (std::size_t i = 0; i < specs.size(); ++i) {
+                if (IsStandbySlotIndex(i) && specs[i].Slot != 0U) {
+                    (void)sc::RevertSlotPatch(memory, specs[i]);
+                }
+            }
+            mInstalled = false;
+            mActive2pInstalled = false;
+            mBuild = nullptr;
+            return false;
+        }
         return true;
     }
 
@@ -494,6 +523,7 @@ class CoopHooks {
             }
         }
         mInstalled = false;
+        mActive2pInstalled = false;
         ResetHostState();
         return true;
     }
@@ -582,17 +612,55 @@ class CoopHooks {
             ProcessRestore(memory);
         }
         ApplyInstallPolicy(memory);
-        if (mMirrorDirty || !mMirrorWritten) {
+        if (mMirrorDirty || !mMirrorWritten ||
+            ComputeMirrorDiscreteSignature() != mLastMirrorDiscreteSig) {
             WriteMirror(memory);
         }
-        const bool v6Fresh =
-            mP2 != 0U && mP1 != 0U && mHudSnapFromV6Frame == mFrameNo &&
-            mHudSnapEnabled == mEnabled && mHudSnapPort1Present == mPort1.Present &&
-            mHudSnapPort1Joined == mPort1.Joined && mHudSnapPort1Connected == mPort1.Connected &&
-            mHudSnapP2State == mP2State && mHudSnapP1Bubbled == mP1Bubbled &&
+        const bool inCourse = mP2 != 0U && mP1 != 0U;
+        const bool inMap = !inCourse && mMapP2 != 0U && mMapP2Visible;
+        const bool effectiveEnabled = mEnabled && mSupport != BuildSupport::Unsupported;
+        const bool effectiveP2Luigi = (mP2 != 0U || mMapP2 != 0U) ? mP2Luigi : mConfig.Player2Luigi;
+        const bool flagsMatch =
+            mHudSnapValid &&
+            mHudSnapEnabled == effectiveEnabled &&
+            mHudSnapInCourse == inCourse &&
+            mHudSnapInMap == inMap &&
+            mHudSnapPort1Present == mPort1.Present &&
+            mHudSnapPort1Joined == mPort1.Joined &&
+            mHudSnapPort1Connected == mPort1.Connected &&
+            mHudSnapP1Luigi == mP1Luigi &&
+            mHudSnapP2Luigi == effectiveP2Luigi &&
+            mHudSnapP2State == mP2State &&
+            mHudSnapP1Bubbled == mP1Bubbled &&
             mHudSnapModelHidden == mModelHidden &&
-            mHudSnapBubbleReason == mBubbleReason && mHudSnapPopSeq == mPopBurstSeq;
-        if (!v6Fresh) {
+            mHudSnapBubbleReason == mBubbleReason &&
+            mHudSnapSitsOut == mSitsOut &&
+            mHudSnapPopSeq == mPopBurstSeq;
+        const bool v6Fresh =
+            flagsMatch && inCourse && mHudSnapFromV6Frame == mFrameNo;
+        bool standbyFresh = false;
+        if (!v6Fresh && flagsMatch && !mActive2pInstalled && !WantActive2pSlots()) {
+            if (!inCourse) {
+                standbyFresh = true;
+            } else if (CourseAlive(memory)) {
+                const uint32_t nerve = CurrentSceneNerve(memory);
+                const uint32_t play = mBuild->CourseNervePlay;
+                const bool inActivePlayNerve = (nerve == play || nerve == play + 4U || nerve == play + 8U);
+                const bool inPlay = (nerve == play);
+                const bool inPause = (nerve == play + 0x10U);
+                const bool hudInPlay =
+                    (mCourseIntroHudSteps == 0U && inActivePlayNerve) &&
+                    !IsActorDeadOrMissed(memory, mP1);
+                standbyFresh = (inPlay == mHudSnapshot.InPlay) &&
+                               (inPause == mHudSnapshot.InPause) &&
+                               (hudInPlay == mHudSnapshot.HudInPlay) &&
+                               !mHudSnapshot.CamValid;
+            } else {
+                standbyFresh = !mHudSnapshot.InPlay && !mHudSnapshot.InPause &&
+                               !mHudSnapshot.HudInPlay && !mHudSnapshot.CamValid;
+            }
+        }
+        if (!v6Fresh && !standbyFresh) {
             RefreshHudSnapshot(memory);
         }
     }
@@ -624,6 +692,14 @@ class CoopHooks {
             return reject();
         }
         AdoptBlock(*saved);
+        if (mP2 != 0U && mP2State == P2State::Hidden && mBubbleReason == BubbleReason::Waiting &&
+            !Live()) {
+            const uint32_t mh = Word(memory, mP2 + kPlayerModelHolder);
+            mModelHidden = (mh == 0U) || IsActorModelHidden(memory, mP2);
+            mShadowCleared = (mShadow != 0U && Word(memory, mShadow + kCtrlHold) == 0U &&
+                              Word(memory, mShadow + kCtrlStickX) == 0U &&
+                              Word(memory, mShadow + kCtrlStickY) == 0U);
+        }
         // Only a Player 2 this engine's layout made has room behind it.
         mMirrorOk = mP2 != 0U && MirrorFits(memory, mP2);
         mRelearn = mP2 == 0U && mMapP2 == 0U;
@@ -911,6 +987,7 @@ class CoopHooks {
     [[nodiscard]] uint32_t Pc(uint32_t index) const noexcept { return mConfig.PcBase + 4U * index; }
     [[nodiscard]] const CoopBuild* Build() const noexcept { return mBuild; }
     [[nodiscard]] bool Installed() const noexcept { return mInstalled; }
+    [[nodiscard]] bool Active2pInstalled() const noexcept { return mActive2pInstalled; }
     [[nodiscard]] bool Enabled() const noexcept { return mEnabled; }
     [[nodiscard]] BuildSupport Support() const noexcept { return mSupport; }
     [[nodiscard]] bool WantsUpdate() const noexcept {
@@ -975,6 +1052,123 @@ class CoopHooks {
     static uint32_t TransAddr(Memory& m, uint32_t actor) noexcept {
         const uint32_t pose = Word(m, actor + kActorPoseKeeper);
         return pose == 0U ? 0U : pose + kPoseTrans;
+    }
+    template <typename Memory>
+    uint32_t CachedTransAddr(Memory& m, uint32_t actor) noexcept {
+        if (actor == 0U) {
+            return 0U;
+        }
+        if (actor == mP1) {
+            if (mCachedP1Actor == mP1 && mCachedP1PoseTrans != 0U) {
+                return mCachedP1PoseTrans;
+            }
+            const uint32_t addr = TransAddr(m, mP1);
+            if (addr != 0U) {
+                mCachedP1Actor = mP1;
+                mCachedP1PoseTrans = addr;
+            }
+            return addr;
+        }
+        if (actor == mP2) {
+            if (mCachedP2Actor == mP2 && mCachedP2PoseTrans != 0U) {
+                return mCachedP2PoseTrans;
+            }
+            const uint32_t addr = TransAddr(m, mP2);
+            if (addr != 0U) {
+                mCachedP2Actor = mP2;
+                mCachedP2PoseTrans = addr;
+            }
+            return addr;
+        }
+        return TransAddr(m, actor);
+    }
+    template <typename Memory>
+    uint32_t CachedApp(Memory& m) noexcept {
+        if (mCachedApp != 0U) {
+            return mCachedApp;
+        }
+        const uint32_t app = App(m);
+        if (IsAlignedPtr(app)) {
+            mCachedApp = app;
+        }
+        return app;
+    }
+    template <typename Memory>
+    uint32_t CachedPadArray(Memory& m) noexcept {
+        if (mCachedPadArray != 0U) {
+            return mCachedPadArray;
+        }
+        const uint32_t arr = PadArray(m);
+        if (IsAlignedPtr(arr)) {
+            mCachedPadArray = arr;
+        }
+        return arr;
+    }
+    template <typename Memory>
+    uint32_t CachedConstHolder(Memory& m) noexcept {
+        if (mCachedConstHolder != 0U) {
+            return mCachedConstHolder;
+        }
+        const uint32_t holder = Word(m, mBuild->PlayerConstHolderPtr);
+        if (IsAlignedPtr(holder)) {
+            mCachedConstHolder = holder;
+        }
+        return holder;
+    }
+    template <typename Memory>
+    uint32_t CachedPlayerSeKeeper(Memory& m, uint32_t actor) noexcept {
+        if (actor == 0U) {
+            return 0U;
+        }
+        if (actor == mP1) {
+            if (mCachedP1Actor == mP1 && mCachedP1SeKeeper != 0U) {
+                return mCachedP1SeKeeper;
+            }
+            const uint32_t sk = Word(m, mP1 + kPlayerSeKeeper);
+            if (IsAlignedPtr(sk)) {
+                mCachedP1Actor = mP1;
+                mCachedP1SeKeeper = sk;
+            }
+            return sk;
+        }
+        if (actor == mP2) {
+            if (mCachedP2Actor == mP2 && mCachedP2SeKeeper != 0U) {
+                return mCachedP2SeKeeper;
+            }
+            const uint32_t sk = Word(m, mP2 + kPlayerSeKeeper);
+            if (IsAlignedPtr(sk)) {
+                mCachedP2Actor = mP2;
+                mCachedP2SeKeeper = sk;
+            }
+            return sk;
+        }
+        return Word(m, actor + kPlayerSeKeeper);
+    }
+    [[nodiscard]] uint32_t ComputeMirrorDiscreteSignature() const noexcept {
+        uint32_t sig = 0U;
+        sig |= (mEnabled ? 1U : 0U) << 0U;
+        sig |= (static_cast<uint32_t>(mP2State) & 3U) << 1U;
+        sig |= (static_cast<uint32_t>(mBubbleReason) & 7U) << 3U;
+        sig |= (mP1Bubbled ? 1U : 0U) << 6U;
+        sig |= (mDied ? 1U : 0U) << 7U;
+        sig |= (mP1Died ? 1U : 0U) << 8U;
+        sig |= (mWantBubble ? 1U : 0U) << 9U;
+        sig |= (mWantP1Bubble ? 1U : 0U) << 10U;
+        sig |= (mWantWarp ? 1U : 0U) << 11U;
+        sig |= (mChargePending ? 1U : 0U) << 12U;
+        sig |= (mP1ChargePending ? 1U : 0U) << 13U;
+        sig |= (mSitsOut ? 1U : 0U) << 14U;
+        sig |= (mPitRespawnPending ? 1U : 0U) << 15U;
+        sig |= (mDeathRespawnInvulnPending ? 1U : 0U) << 16U;
+        sig |= (static_cast<uint32_t>(mWarpLeader) & 3U) << 17U;
+        sig |= (mP1Luigi ? 1U : 0U) << 19U;
+        sig |= (mP2Luigi ? 1U : 0U) << 20U;
+        sig |= (static_cast<uint32_t>(mP2CategoryAdded) & 3U) << 21U;
+        sig |= (mMapP2Visible ? 1U : 0U) << 23U;
+        sig |= (mMapCategoryAdded != 0U ? 1U : 0U) << 24U;
+        sig |= (mP2 != 0U ? 1U : 0U) << 25U;
+        sig |= (mMapP2 != 0U ? 1U : 0U) << 26U;
+        return sig;
     }
     template <typename Memory>
     static uint32_t Virtual(Memory& m, uint32_t object, uint32_t slotOffset) noexcept {
@@ -1134,6 +1328,8 @@ class CoopHooks {
         mMirrorWords = words;
         mMirrorWritten = true;
         mMirrorDirty = false;
+        mLastMirrorWriteStep = mStats.Ticks;
+        mLastMirrorDiscreteSig = ComputeMirrorDiscreteSignature();
     }
 
     template <typename Memory>
@@ -1187,27 +1383,134 @@ class CoopHooks {
         }
     }
 
+    [[nodiscard]] bool WantActive2pSlots() const noexcept {
+        if (Live()) {
+            return true;
+        }
+        if (mP2State == P2State::Active || mP1Bubbled) {
+            return true;
+        }
+        if (mP2 != 0U && mP2State == P2State::Hidden &&
+            (!mModelHidden || mBubbleReason != BubbleReason::Waiting)) {
+            return true;
+        }
+        if (mShadow != 0U && !mShadowCleared) {
+            return true;
+        }
+        if (mCamPaired || mMapP2Visible) {
+            return true;
+        }
+        if (mRelearn || mTriggeredPlatformWaitingCount > 0U || mActiveWarpObj != 0U ||
+            mWarpLeader != 0U || mGoalGraceActive || mGoalCommitPending ||
+            mActiveTelescope != 0U || mItemStockWaitKeeper != 0U ||
+            mGlobalPlayerSwappedToP2 || mV2PauseSavedLr != 0U ||
+            StarboardCtr::CoopReserveItemRequester() == 2U) {
+            return true;
+        }
+        if (mScope.Depth() > 0U || mTick.Active() || mV3.Active() || mV8.Active() ||
+            mMapV3.Active() || mMapTick.Active() || mMapDtor.Active()) {
+            return true;
+        }
+        return false;
+    }
+
+    template <typename Memory>
+    bool InstallActive2pSlots(Memory& m) noexcept {
+        if (!mInstalled || mBuild == nullptr || mActive2pInstalled) {
+            return mActive2pInstalled;
+        }
+        const auto specs = Specs();
+        std::size_t applied = 0;
+        for (; applied < specs.size(); ++applied) {
+            if (IsStandbySlotIndex(applied) || specs[applied].Slot == 0U) {
+                continue;
+            }
+            if (sc::ApplySlotPatch(m, specs[applied]) != sc::SlotState::Patched) {
+                break;
+            }
+        }
+        if (applied != specs.size()) {
+            for (std::size_t i = 0; i < applied; ++i) {
+                if (!IsStandbySlotIndex(i) && specs[i].Slot != 0U) {
+                    (void)sc::RevertSlotPatch(m, specs[i]);
+                }
+            }
+            return false;
+        }
+        mActive2pInstalled = true;
+        return true;
+    }
+
+    template <typename Memory>
+    void UninstallActive2pSlots(Memory& m) noexcept {
+        if (!mInstalled || mBuild == nullptr || !mActive2pInstalled) {
+            return;
+        }
+        if (mScope.Depth() > 0U || mTick.Active() || mV3.Active() || mV8.Active() ||
+            mMapV3.Active() || mMapTick.Active() || mMapDtor.Active() || mV2PauseSavedLr != 0U) {
+            return;
+        }
+        const auto specs = Specs();
+        for (std::size_t i = 0; i < specs.size(); ++i) {
+            if (!IsStandbySlotIndex(i) && specs[i].Slot != 0U) {
+                (void)sc::RevertSlotPatch(m, specs[i]);
+            }
+        }
+        mActive2pInstalled = false;
+        mCamValid = false;
+        mHudSnapFromV6Frame = 0xFFFFFFFFU;
+    }
+
+    template <typename Memory>
+    void SyncActive2pSlots(Memory& m) noexcept {
+        if (!mInstalled || mBuild == nullptr) {
+            return;
+        }
+        if (WantActive2pSlots()) {
+            if (!mActive2pInstalled) {
+                (void)InstallActive2pSlots(m);
+            }
+        } else if (mActive2pInstalled) {
+            UninstallActive2pSlots(m);
+        }
+    }
+
     template <typename Memory>
     void SyncSlots(Memory& m) noexcept {
         mBuild = DetectBuild(m);
         mInstalled = false;
+        mActive2pInstalled = false;
         if (mBuild == nullptr) {
             return;
         }
-        std::size_t active = 0;
-        std::size_t patched = 0;
+        std::size_t standbyActive = 0;
+        std::size_t standbyPatched = 0;
+        std::size_t active2pActive = 0;
+        std::size_t active2pPatched = 0;
         const auto specs = Specs();
-        for (const sc::SlotPatchSpec& spec : specs) {
+        for (std::size_t i = 0; i < specs.size(); ++i) {
+            const sc::SlotPatchSpec& spec = specs[i];
             if (spec.Slot == 0U) {
                 continue;
             }
-            ++active;
-            patched += sc::ReadSlotState(m, spec) == sc::SlotState::Patched ? 1U : 0U;
+            const bool isPatched = sc::ReadSlotState(m, spec) == sc::SlotState::Patched;
+            if (IsStandbySlotIndex(i)) {
+                ++standbyActive;
+                standbyPatched += isPatched ? 1U : 0U;
+            } else {
+                ++active2pActive;
+                active2pPatched += isPatched ? 1U : 0U;
+            }
         }
-        if (patched == active) {
+        if (standbyPatched == standbyActive && active2pPatched == active2pActive) {
             mInstalled = true;
+            mActive2pInstalled = true;
             ApplyCapacityPatches(m);
-        } else if (patched != 0U) {
+        } else if (standbyPatched == standbyActive && active2pPatched == 0U) {
+            mInstalled = true;
+            mActive2pInstalled = false;
+            ApplyCapacityPatches(m);
+        } else if (standbyPatched != 0U || active2pPatched != 0U) {
             for (const sc::SlotPatchSpec& spec : specs) {
                 if (spec.Slot != 0U) {
                     (void)sc::RevertSlotPatch(m, spec);
@@ -1220,7 +1523,9 @@ class CoopHooks {
     void ApplyInstallPolicy(Memory& m) noexcept {
         if (mEnabled || mP2 != 0U || mP2CategoryAdded != 0U || mMapP2 != 0U ||
             mMapCategoryAdded != 0U || mRelearn) {
-            (void)Install(m);
+            if (Install(m)) {
+                SyncActive2pSlots(m);
+            }
         } else if (mInstalled) {
             (void)Uninstall(m);
         }
@@ -1272,14 +1577,14 @@ class CoopHooks {
             const bool needP2Visuals = (mP2State == P2State::Active || snap.BubbledPlayer == 2U);
             const bool needP1Visuals = (mP2State == P2State::Active || mP1Bubbled);
             if (needP1Visuals) {
-                if (const uint32_t t1 = TransAddr(m, mP1); t1 != 0U) {
+                if (const uint32_t t1 = CachedTransAddr(m, mP1); t1 != 0U) {
                     snap.P1Pos = ReadVec(m, t1);
                     snap.P1PosValid = true;
                 }
                 snap.P1IsSmall = IsActorMini(m, mP1);
             }
             if (needP2Visuals) {
-                if (const uint32_t t2 = TransAddr(m, mP2); t2 != 0U) {
+                if (const uint32_t t2 = CachedTransAddr(m, mP2); t2 != 0U) {
                     snap.P2Pos = ReadVec(m, t2);
                     snap.P2PosValid = true;
                 }
@@ -1308,14 +1613,20 @@ class CoopHooks {
         snap.StepSeq = mStats.Ticks;
         snap.FrameSeq = ++mHudSeq;
         mHudSnapshot = snap;
-        mHudSnapEnabled = mEnabled;
+        mHudSnapValid = true;
+        mHudSnapEnabled = snap.Enabled;
+        mHudSnapInCourse = snap.InCourse;
+        mHudSnapInMap = snap.InMap;
         mHudSnapPort1Present = mPort1.Present;
         mHudSnapPort1Joined = mPort1.Joined;
         mHudSnapPort1Connected = mPort1.Connected;
+        mHudSnapP1Luigi = snap.P1Luigi;
+        mHudSnapP2Luigi = snap.P2Luigi;
         mHudSnapP2State = mP2State;
         mHudSnapP1Bubbled = mP1Bubbled;
         mHudSnapModelHidden = mModelHidden;
         mHudSnapBubbleReason = mBubbleReason;
+        mHudSnapSitsOut = mSitsOut;
         mHudSnapPopSeq = mPopBurstSeq;
     }
 
@@ -1574,6 +1885,25 @@ class CoopHooks {
         mMirrorWritten = false;
         mMirrorDirty = true;
         mShadowCleared = false;
+        mCachedApp = 0U;
+        mCachedPadArray = 0U;
+        mCachedConstHolder = 0U;
+        mCachedVoiceSeSystem = 0U;
+        mCachedVoiceFnAddr = 0U;
+        mCachedVoiceTbl1Addr = 0U;
+        mCachedVoiceTbl2Addr = 0U;
+        mCachedP1Actor = 0U;
+        mCachedP1PoseTrans = 0U;
+        mCachedP1SeKeeper = 0U;
+        mCachedP2Actor = 0U;
+        mCachedP2PoseTrans = 0U;
+        mCachedP2SeKeeper = 0U;
+        mStepCacheFrame = 0xFFFFFFFFU;
+        mStepBothAlive = false;
+        mTrackedPlatformCount = 0U;
+        mLastMirrorWriteStep = 0U;
+        mLastMirrorDiscreteSig = 0xFFFFFFFFU;
+        mHudSnapValid = false;
         mHudSnapFromV6Frame = 0xFFFFFFFFU;
         mCamera.Reset();
         mTickFrame = mFrameNo - 1U;
@@ -2024,6 +2354,11 @@ class CoopHooks {
             return original;
         }
         (void)TakePendingEnd(m);
+        if (mP2 != 0U && !mActive2pInstalled && !CourseAlive(m) &&
+            !mTick.Active() && !mV3.Active() && !mV8.Active()) {
+            ++mStats.SceneLost;
+            EndScene(m, false);
+        }
         ++mFrameNo;
         if (mActiveTrampolineOwnerCount > 0U) {
             uint8_t aliveOwners = 0U;
@@ -2053,12 +2388,17 @@ class CoopHooks {
         SyncHapticMask();
         const bool p2Out = mP2 != 0U && mP2State == P2State::Active;
         if (!mEnabled && !p2Out) {
+            SyncActive2pSlots(m);
             return original;
         }
         ++mStats.Frames;
         if (mPortSource != nullptr) {
             mPort1 = mPortSource(mPortContext);
         }
+        // Promote immediately to Active-2P slots BEFORE CtrlSample, CourseSelectMove,
+        // PlayerMovement, actor hooks, and LookAtCalcView run on this step when P2 joins,
+        // and demote back to Standby once P2 is cleanly hidden and camera settled.
+        SyncActive2pSlots(m);
         return original;
     }
 
@@ -2181,6 +2521,9 @@ class CoopHooks {
             }
             return original;
         }
+        if (!mActive2pInstalled) {
+            (void)InstallActive2pSlots(m);
+        }
         if (!mTick.Begin(r, r[14], 64U)) {
             ++mStats.ChainFaults;
             return forP2 ? ScopeP2(r, m, original) : original;
@@ -2191,7 +2534,13 @@ class CoopHooks {
         if (forP2) {
             ++mStats.TicksFromP2;
         }
-        mMirrorDirty = true;
+        // Throttle continuous guest-mirror writes to every 30 steps (~1s) during steady
+        // active-2P play; discrete state changes (bubble/death/revive/warp/spawn/hide)
+        // still flush immediately on the exact transition frame via ComputeMirrorDiscreteSignature().
+        if (!mMirrorWritten || (mStats.Ticks - mLastMirrorWriteStep) >= 30U ||
+            ((mP2State == P2State::Hidden || mP1Bubbled) && mHiddenFrames <= 60U)) {
+            mMirrorDirty = true;
+        }
         mHudSnapFromV6Frame = 0xFFFFFFFFU;
         const uint32_t a[] = {mShadow};
         return Call(mTick, r, mBuild->CtrlUpdate.Original, kTickAfterShadow, a);
@@ -2574,12 +2923,16 @@ class CoopHooks {
         const uint32_t partnerActor = hidingP1 ? mP2 : mP1;
         if (hidingP1) {
             mP1Bubbled = true;
+            mStepCacheFrame = 0xFFFFFFFFU;
+            mMirrorDirty = true;
             mWantP1Bubble = false;
             mWantP1Warp = false;
             mP1HaveLastPos = false;
             mWantWarp = false;  // Player 2 is the only one out: nothing to bring it to
         } else {
             mP2State = P2State::Hidden;
+            mStepCacheFrame = 0xFFFFFFFFU;
+            mMirrorDirty = true;
             mWantBubble = false;
             mWantWarp = false;
             mHaveLastPos = false;
@@ -2678,6 +3031,8 @@ class CoopHooks {
             mReviveGraceSteps = mConfig.ReviveGraceSteps;
         }
         mModelHidden = false;
+        mStepCacheFrame = 0xFFFFFFFFU;
+        mMirrorDirty = true;
         mBubbleReason = BubbleReason::None;
         mBubblePosValid = false;
         mBubbleRenderPosValid = false;
@@ -2710,13 +3065,14 @@ class CoopHooks {
         if (mP2 == 0U || mP1 == 0U) {
             return FinishTick(r, m);
         }
-        if (mCourseIntroHudSteps > 0U && InPlay(m)) {
+        const bool inPlay = InPlay(m);
+        if (mCourseIntroHudSteps > 0U && inPlay) {
             --mCourseIntroHudSteps;
         }
         if (mWarpCooldownSteps > 0U) {
             --mWarpCooldownSteps;
         }
-        if (mP2State == P2State::Active && InPlay(m)) {
+        if (mP2State == P2State::Active && inPlay) {
             if (const uint32_t holder = Word(m, mP2 + kPlayerStateHolder); holder != 0U) {
                 if (const uint32_t figDir = Word(m, holder + kStateHolderFigureDirector); figDir != 0U) {
                     const uint32_t fig = Word(m, figDir);
@@ -2727,18 +3083,20 @@ class CoopHooks {
             }
         }
         // Secondary grounded-edge haptic attribution complementing PlayerSeStartSe.
-        if (InPlay(m)) {
-            const bool p1G = !mP1Bubbled && IsActorGrounded(m, mP1);
-            const bool p2G = mP2State == P2State::Active && IsActorGrounded(m, mP2);
-            if (mPrevP1GroundedValid && p1G != mPrevP1Grounded && !mP1Bubbled) {
+        bool p1GroundedNow = false;
+        bool p2GroundedNow = false;
+        if (inPlay) {
+            p1GroundedNow = !mP1Bubbled && IsActorGrounded(m, mP1);
+            p2GroundedNow = mP2State == P2State::Active && IsActorGrounded(m, mP2);
+            if (mPrevP1GroundedValid && p1GroundedNow != mPrevP1Grounded && !mP1Bubbled) {
                 NotePlayerHapticActivity(1U);
             }
-            if (mPrevP2GroundedValid && p2G != mPrevP2Grounded && mP2State == P2State::Active) {
+            if (mPrevP2GroundedValid && p2GroundedNow != mPrevP2Grounded && mP2State == P2State::Active) {
                 NotePlayerHapticActivity(2U);
             }
-            mPrevP1Grounded = p1G;
+            mPrevP1Grounded = p1GroundedNow;
             mPrevP1GroundedValid = true;
-            mPrevP2Grounded = p2G;
+            mPrevP2Grounded = p2GroundedNow;
             mPrevP2GroundedValid = true;
         }
         // 3D World GoalPole dual-player grace window (~2.5s): hold the first grabber
@@ -2827,21 +3185,21 @@ class CoopHooks {
         mPrevP1ManualBubbleChord = p1ManualChordHeld;
 
         // Track last known active P1 position and grounded safe-ground positions.
-        if (!mP1Bubbled && InPlay(m)) {
-            if (const uint32_t p1t = TransAddr(m, mP1); p1t != 0U) {
+        if (!mP1Bubbled && inPlay) {
+            if (const uint32_t p1t = CachedTransAddr(m, mP1); p1t != 0U) {
                 const sc::Vec3 p1Cur = ReadVec(m, p1t);
                 mP1SafePos = p1Cur;
                 mP1SafePosValid = true;
-                if (IsActorGrounded(m, mP1) && (!mP1SafeGroundValid || mP2State == P2State::Hidden)) {
+                if (p1GroundedNow && (!mP1SafeGroundValid || mP2State == P2State::Hidden)) {
                     mP1SafeGroundPos = p1Cur;
                     mP1SafeGroundValid = true;
                 }
             }
         }
-        if (mP2State == P2State::Active && InPlay(m)) {
-            if (const uint32_t p2t = TransAddr(m, mP2); p2t != 0U) {
+        if (mP2State == P2State::Active && inPlay) {
+            if (const uint32_t p2t = CachedTransAddr(m, mP2); p2t != 0U) {
                 const sc::Vec3 p2Cur = ReadVec(m, p2t);
-                if (IsActorGrounded(m, mP2) && (!mP2SafeGroundValid || mP1Bubbled)) {
+                if (p2GroundedNow && (!mP2SafeGroundValid || mP1Bubbled)) {
                     mP2SafeGroundPos = p2Cur;
                     mP2SafeGroundValid = true;
                 }
@@ -3434,10 +3792,16 @@ class CoopHooks {
 
     template <typename Memory>
     bool ResolveVoiceSlots(Memory& m, uint32_t* fnAddr, uint32_t* tbl1Addr,
-                           uint32_t* tbl2Addr) const noexcept {
+                           uint32_t* tbl2Addr) noexcept {
         if (!IsAlignedPtr(mSeSystem) || mBuild == nullptr || mBuild->MarioVoiceFn == 0U ||
             mBuild->LuigiVoiceFn == 0U || mBuild->MarioVoiceTbl == 0U || mBuild->LuigiVoiceTbl == 0U) {
             return false;
+        }
+        if (mCachedVoiceSeSystem == mSeSystem && mCachedVoiceFnAddr != 0U) {
+            *fnAddr = mCachedVoiceFnAddr;
+            *tbl1Addr = mCachedVoiceTbl1Addr;
+            *tbl2Addr = mCachedVoiceTbl2Addr;
+            return true;
         }
         uint32_t sub4 = 0U;
         uint32_t sub40 = 0U;
@@ -3462,6 +3826,10 @@ class CoopHooks {
         if (!fnOk || !tbl1Ok || !tbl2Ok) {
             return false;
         }
+        mCachedVoiceSeSystem = mSeSystem;
+        mCachedVoiceFnAddr = fAddr;
+        mCachedVoiceTbl1Addr = t1Addr;
+        mCachedVoiceTbl2Addr = t2Addr;
         *fnAddr = fAddr;
         *tbl1Addr = t1Addr;
         *tbl2Addr = t2Addr;
@@ -4276,6 +4644,9 @@ class CoopHooks {
                     }
                     return CompleteV3Hide(r, m);
                 }
+                if (!mActive2pInstalled) {
+                    (void)InstallActive2pSlots(m);
+                }
                 WriteMirror(m);
                 return mV3.Finish(r, false);
             }
@@ -4310,6 +4681,8 @@ class CoopHooks {
     template <typename Memory>
     uint32_t CompleteV3Hide(uint32_t* r, Memory& m) noexcept {
         mP2State = P2State::Hidden;
+        mStepCacheFrame = 0xFFFFFFFFU;
+        mMirrorDirty = true;
         mModelHidden = true;
         mShadowCleared = true;
         mBubbleReason = BubbleReason::Waiting;
@@ -4575,9 +4948,9 @@ class CoopHooks {
     template <typename Memory>
     uint32_t ScopeP2(uint32_t* r, Memory& m, uint32_t original, bool swapSaveCharacter = true,
                      bool swapSaveFigure = false) noexcept {
-        const uint32_t arr = PadArray(m);
-        const uint32_t app = App(m);
-        const uint32_t holder = Word(m, mBuild->PlayerConstHolderPtr);
+        const uint32_t arr = CachedPadArray(m);
+        const uint32_t app = CachedApp(m);
+        const uint32_t holder = CachedConstHolder(m);
         if (arr == 0U || app == 0U || holder == 0U) {
             return original;
         }
@@ -4586,7 +4959,8 @@ class CoopHooks {
                         Word(m, holder + kConstHolderActive)};
         }
         const World p2World{mShadow, mP2, mP2Luigi ? mBuild->LuigiConst : mBuild->MarioConst};
-        return EnterScope(r, m, mP2, p2World, original, false, swapSaveCharacter, swapSaveFigure);
+        return EnterScopeResolved(r, m, arr, app, holder, mP2, p2World, original, false,
+                                  swapSaveCharacter, swapSaveFigure);
     }
 
     struct World {
@@ -4608,10 +4982,8 @@ class CoopHooks {
             mScope.TopId() == mP2) {
             return original;
         }
-        const uint32_t p2Binder = Word(m, mP2 + kPlayerBinder);
-        if (p2Binder == 0U) {
-            return original;
-        }
+        // Check the climb object's binder FIRST: 99%+ of poles/ropes/trees are unbound
+        // (objBinder == 0) and exit immediately without reading mP2/mP1 + kPlayerBinder.
         uint32_t objBinder = 0U;
         if (index == kClimbPole) {
             objBinder = Word(m, self + kPoleBinder);
@@ -4623,14 +4995,19 @@ class CoopHooks {
             const uint32_t sub = Word(m, self + kTreeAChild);
             objBinder = sub != 0U ? Word(m, sub + kTreeAChildBinder) : 0U;
         }
-        if (objBinder != 0U) {
-            if (objBinder == p2Binder) {
-                MarkNonWarpBind(mP2, self);
-                return ScopeP2(r, m, original);
-            }
-            if (mP1 != 0U && objBinder == Word(m, mP1 + kPlayerBinder)) {
-                MarkNonWarpBind(mP1, self);
-            }
+        if (objBinder == 0U) {
+            return original;
+        }
+        const uint32_t p2Binder = Word(m, mP2 + kPlayerBinder);
+        if (p2Binder == 0U) {
+            return original;
+        }
+        if (objBinder == p2Binder) {
+            MarkNonWarpBind(mP2, self);
+            return ScopeP2(r, m, original);
+        }
+        if (mP1 != 0U && objBinder == Word(m, mP1 + kPlayerBinder)) {
+            MarkNonWarpBind(mP1, self);
         }
         return original;
     }
@@ -4799,6 +5176,19 @@ class CoopHooks {
     }
 
     template <typename Memory>
+    [[nodiscard]] bool StepBothPlayersAliveAndUnbubbled(Memory& m) noexcept {
+        if (!mEnabled || mP1 == 0U || mP2 == 0U || mP2State != P2State::Active ||
+            mP1Bubbled || mWantP1Bubble || mP1Died || mWantBubble || mDied) {
+            return false;
+        }
+        if (mStepCacheFrame != mFrameNo) {
+            mStepBothAlive = !IsActorDeadFlag(m, mP1) && !IsActorDeadFlag(m, mP2);
+            mStepCacheFrame = mFrameNo;
+        }
+        return mStepBothAlive;
+    }
+
+    template <typename Memory>
     uint32_t OnTriggeredPlatformMove(uint32_t index, uint32_t* r, Memory& m) noexcept {
         const uint32_t original =
             index == kRailMoveMove ? mBuild->RailMoveMove.Original : mBuild->KeyMoveMove.Original;
@@ -4806,7 +5196,7 @@ class CoopHooks {
             index == kRailMoveMove ? mBuild->RailMoveNrvStandBy : mBuild->KeyMoveNrvStandBy;
         const uint32_t self = r[0];
         if (self == 0U || standByNerve == 0U ||
-            (mTriggeredPlatformWaitingCount == 0U && !BothPlayersAliveAndUnbubbled(m))) {
+            (mTriggeredPlatformWaitingCount == 0U && !StepBothPlayersAliveAndUnbubbled(m))) {
             return original;
         }
         const uint32_t keeper = Word(m, self + kActorNerveKeeper);
@@ -4814,6 +5204,24 @@ class CoopHooks {
             return original;
         }
         const uint32_t curNerve = Word(m, keeper + kKeeperNerve);
+        const bool inStandBy = (curNerve == standByNerve);
+
+        // Find existing tracked entry only when at least one StandBy platform is tracked.
+        TriggeredPlatformEntry* entry = nullptr;
+        if (mTrackedPlatformCount > 0U) {
+            for (auto& e : mTriggeredPlatforms) {
+                if (e.Actor == self) {
+                    entry = &e;
+                    break;
+                }
+            }
+        }
+        // Continuously moving platforms (~90% of RailMove/KeyMove actors) never enter
+        // StandBy: exit immediately BEFORE reading kKeeperNextNerve, TransAddr, or ReadVec!
+        if (!inStandBy && entry == nullptr) {
+            return original;
+        }
+
         const uint32_t nextNerve = Word(m, keeper + kKeeperNextNerve);
         const uint32_t transAddr = TransAddr(m, self);
         if (transAddr == 0U) {
@@ -4821,16 +5229,6 @@ class CoopHooks {
         }
         const sc::Vec3 platPos = ReadVec(m, transAddr);
 
-        // Find existing tracked entry for this platform.
-        TriggeredPlatformEntry* entry = nullptr;
-        for (auto& e : mTriggeredPlatforms) {
-            if (e.Actor == self) {
-                entry = &e;
-                break;
-            }
-        }
-
-        const bool inStandBy = (curNerve == standByNerve);
         const bool leavingStandBy =
             (nextNerve != 0U && nextNerve != standByNerve) || (!inStandBy);
 
@@ -4839,6 +5237,7 @@ class CoopHooks {
                 for (auto& e : mTriggeredPlatforms) {
                     if (e.Actor == 0U) {
                         e = {self, standByNerve, platPos, 0U, false};
+                        ++mTrackedPlatformCount;
                         break;
                     }
                 }
@@ -4859,10 +5258,13 @@ class CoopHooks {
                     --mTriggeredPlatformWaitingCount;
                 }
                 entry->Actor = 0U;
+                if (mTrackedPlatformCount > 0U) {
+                    --mTrackedPlatformCount;
+                }
                 return original;
             }
-            const uint32_t p1Trans = TransAddr(m, mP1);
-            const uint32_t p2Trans = TransAddr(m, mP2);
+            const uint32_t p1Trans = CachedTransAddr(m, mP1);
+            const uint32_t p2Trans = CachedTransAddr(m, mP2);
             if (p1Trans == 0U || p2Trans == 0U) {
                 return original;
             }
@@ -4894,6 +5296,9 @@ class CoopHooks {
                         --mTriggeredPlatformWaitingCount;
                     }
                     sib.Actor = 0U;
+                    if (mTrackedPlatformCount > 0U) {
+                        --mTrackedPlatformCount;
+                    }
                 }
             }
             return original;
@@ -4909,16 +5314,22 @@ class CoopHooks {
             }
             entry->WaitingForBoth = false;
             entry->Actor = 0U;
+            if (mTrackedPlatformCount > 0U) {
+                --mTrackedPlatformCount;
+            }
             return original;
         }
-        const uint32_t p1Trans = TransAddr(m, mP1);
-        const uint32_t p2Trans = TransAddr(m, mP2);
+        const uint32_t p1Trans = CachedTransAddr(m, mP1);
+        const uint32_t p2Trans = CachedTransAddr(m, mP2);
         if (p1Trans == 0U || p2Trans == 0U) {
             if (entry->WaitingForBoth && mTriggeredPlatformWaitingCount > 0U) {
                 --mTriggeredPlatformWaitingCount;
             }
             entry->WaitingForBoth = false;
             entry->Actor = 0U;
+            if (mTrackedPlatformCount > 0U) {
+                --mTrackedPlatformCount;
+            }
             return original;
         }
         const sc::Vec3 p1Pos = ReadVec(m, p1Trans);
@@ -4940,6 +5351,9 @@ class CoopHooks {
             }
             entry->WaitingForBoth = false;
             entry->Actor = 0U;
+            if (mTrackedPlatformCount > 0U) {
+                --mTrackedPlatformCount;
+            }
             return original;
         }
         // Exactly one player stepped on: hold in StandBy until both are aboard or one bubbles.
@@ -5055,7 +5469,7 @@ class CoopHooks {
         const uint32_t original = index == kTrampolineMove ? mBuild->TrampolineMove.Original
                                                            : mBuild->TrampolineControl.Original;
         const uint32_t self = r[0];
-        if (mP1 == 0U || mP2 == 0U || mShadow == 0U || self == 0U) {
+        if (mP1 == 0U || mP2 == 0U || mShadow == 0U || self == 0U || mP2State != P2State::Active) {
             return original;
         }
         const uint32_t curBinder = Word(m, self + kTrampolineBinder);
@@ -5118,7 +5532,7 @@ class CoopHooks {
     uint32_t OnBlockNoteMove(uint32_t* r, Memory& m) noexcept {
         const uint32_t original = mBuild->BlockNoteMove.Original;
         const uint32_t self = r[0];
-        if (mP1 == 0U || mP2 == 0U || mShadow == 0U || self == 0U) {
+        if (mP1 == 0U || mP2 == 0U || mShadow == 0U || self == 0U || mP2State != P2State::Active) {
             return original;
         }
         const uint32_t child = Word(m, self + kBlockNoteChild);
@@ -5284,7 +5698,7 @@ class CoopHooks {
     uint32_t OnGoalPoleMove(uint32_t* r, Memory& m) noexcept {
         const uint32_t original = mBuild->GoalPoleMove.Original;
         const uint32_t self = r[0];
-        if (mP1 == 0U || mP2 == 0U || mShadow == 0U || self == 0U) {
+        if (mP1 == 0U || mP2 == 0U || mShadow == 0U || self == 0U || mP2State != P2State::Active) {
             return original;
         }
         const uint32_t binder = Word(m, self + kGoalPoleBinder);
@@ -5315,7 +5729,7 @@ class CoopHooks {
              mBubbleReason == BubbleReason::Waiting && mScope.Depth() == 0U)) {
             return original;
         }
-        if (seKeeper == Word(m, mP2 + kPlayerSeKeeper)) {
+        if (seKeeper == CachedPlayerSeKeeper(m, mP2)) {
             NotePlayerHapticActivity(2U);
             // Akokoo rc.9 item 6 / GBAtemp #7: P1 as Small Mario pitched up P2 Super Luigi's voice.
             // Scope BOTH [App + kAppPlayerActor] AND [SaveFile + kSaveFigure] to P2 for the
@@ -5328,7 +5742,7 @@ class CoopHooks {
             if (mConfig.ScopeP2PlayerSe && mP2State == P2State::Active) {
                 return ScopeLeafPlayerAudio(r, m, mP2, original);
             }
-        } else if (seKeeper == Word(m, mP1 + kPlayerSeKeeper)) {
+        } else if (seKeeper == CachedPlayerSeKeeper(m, mP1)) {
             NotePlayerHapticActivity(1U);
             if (mConfig.ScopeP2PlayerSe) {
                 if (mScope.TopId() == mP2 && mP1World.Pad != 0U) {
@@ -5588,7 +6002,8 @@ class CoopHooks {
             : index == kWarpCubeMove       ? mBuild->WarpCubeMove.Original
                                            : mBuild->WarpDoorMove.Original;
         const uint32_t self = r[0];
-        if (mP1 == 0U || mP2 == 0U || mShadow == 0U || self == 0U) {
+        if (mP1 == 0U || mP2 == 0U || mShadow == 0U || self == 0U ||
+            (mP2State != P2State::Active && (!Live() || mBubbleReason == BubbleReason::Waiting))) {
             return original;
         }
         const uint32_t binderOff = WarpBinderOffset(index);
@@ -5698,12 +6113,21 @@ class CoopHooks {
     uint32_t EnterScope(uint32_t* r, Memory& m, uint32_t owner, const World& w, uint32_t original,
                         bool forP1, bool swapSaveCharacter = true,
                         bool swapSaveFigure = false) noexcept {
-        const uint32_t arr = PadArray(m);
-        const uint32_t app = App(m);
-        const uint32_t holder = Word(m, mBuild->PlayerConstHolderPtr);
+        const uint32_t arr = CachedPadArray(m);
+        const uint32_t app = CachedApp(m);
+        const uint32_t holder = CachedConstHolder(m);
         if (arr == 0U || app == 0U || holder == 0U) {
             return original;
         }
+        return EnterScopeResolved(r, m, arr, app, holder, owner, w, original, forP1,
+                                  swapSaveCharacter, swapSaveFigure);
+    }
+
+    template <typename Memory>
+    uint32_t EnterScopeResolved(uint32_t* r, Memory& m, uint32_t arr, uint32_t app,
+                                uint32_t holder, uint32_t owner, const World& w, uint32_t original,
+                                bool forP1, bool swapSaveCharacter = true,
+                                bool swapSaveFigure = false) noexcept {
         std::array<sc::WordSwap, 8> swaps{{
             {arr, w.Pad},
             {app + kAppPlayerActor, w.Player},
@@ -5854,8 +6278,8 @@ class CoopHooks {
                 mP1TrackValid = false;
                 return original;
             }
-            const uint32_t t1 = TransAddr(m, mP1);
-            const uint32_t t2 = TransAddr(m, mP2);
+            const uint32_t t1 = CachedTransAddr(m, mP1);
+            const uint32_t t2 = CachedTransAddr(m, mP2);
             if (t1 == 0U || t2 == 0U) {
                 return original;
             }
@@ -6153,6 +6577,9 @@ class CoopHooks {
             SyncGlobalPlayer(m);
             ++mStats.CameraFramed;
         } else if (lr == mBuild->CameraMainReturnPc) {
+            if (!Live() && mP2State == P2State::Hidden && !mP1Bubbled && !mCamPaired) {
+                return original;
+            }
             sc::Vec3 eye = ReadVec(m, cam + kLookAtPos);
             sc::Vec3 at = ReadVec(m, cam + kLookAtAt);
             const sc::Vec3 up = ReadVec(m, cam + kLookAtUp);
@@ -6702,6 +7129,7 @@ class CoopHooks {
     const CoopBuild* mBuild = nullptr;
     BuildSupport mSupport = BuildSupport::NotChecked;
     bool mInstalled = false;
+    bool mActive2pInstalled = false;
     bool mEnabled = true;
     bool mP1Luigi = false;
     bool mV3P1Luigi = false;
@@ -6904,6 +7332,24 @@ class CoopHooks {
     bool mMirrorWritten = false; // mMirrorWords is what the guest copy holds
     bool mMirrorDirty = true;    // mirror write needed on next Update()
     bool mShadowCleared = false; // mShadow holds all-zero idle input
+    uint32_t mCachedApp = 0U;
+    uint32_t mCachedPadArray = 0U;
+    uint32_t mCachedConstHolder = 0U;
+    uint32_t mCachedVoiceSeSystem = 0U;
+    uint32_t mCachedVoiceFnAddr = 0U;
+    uint32_t mCachedVoiceTbl1Addr = 0U;
+    uint32_t mCachedVoiceTbl2Addr = 0U;
+    uint32_t mCachedP1Actor = 0U;
+    uint32_t mCachedP1PoseTrans = 0U;
+    uint32_t mCachedP1SeKeeper = 0U;
+    uint32_t mCachedP2Actor = 0U;
+    uint32_t mCachedP2PoseTrans = 0U;
+    uint32_t mCachedP2SeKeeper = 0U;
+    uint32_t mStepCacheFrame = 0xFFFFFFFFU;
+    bool mStepBothAlive = false;
+    uint8_t mTrackedPlatformCount = 0U;
+    uint64_t mLastMirrorWriteStep = 0U;
+    uint32_t mLastMirrorDiscreteSig = 0xFFFFFFFFU;
     std::array<uint32_t, kP2MirrorWords> mMirrorWords{};
     bool mWantBubble = false;
     bool mWantWarp = false;
@@ -6931,14 +7377,20 @@ class CoopHooks {
     sc::Vec3 mPopBurstPos{};
     uint64_t mHudSeq = 0U;
     uint32_t mHudSnapFromV6Frame = 0xFFFFFFFFU;
+    bool mHudSnapValid = false;
     bool mHudSnapEnabled = false;
+    bool mHudSnapInCourse = false;
+    bool mHudSnapInMap = false;
     bool mHudSnapPort1Present = false;
     bool mHudSnapPort1Joined = false;
     bool mHudSnapPort1Connected = false;
+    bool mHudSnapP1Luigi = false;
+    bool mHudSnapP2Luigi = true;
     P2State mHudSnapP2State = P2State::None;
     bool mHudSnapP1Bubbled = false;
     bool mHudSnapModelHidden = false;
     BubbleReason mHudSnapBubbleReason = BubbleReason::None;
+    bool mHudSnapSitsOut = false;
     uint32_t mHudSnapPopSeq = 0U;
     CoopHudSnapshot mHudSnapshot{};
 };

@@ -26,5 +26,10 @@ namespace Sm3dlSwitch {
 void RenderSm3dlCoopOverlayForTest(StarboardCtr::TitleOverlayCanvas& canvas,
                                    const sm3dl::coop::CoopHudSnapshot& snap,
                                    double seconds, float cameraZoom = 1.0F) noexcept;
+void ResetSm3dlCoopOverlayStateForTest() noexcept;
+[[nodiscard]] bool EvaluateSm3dlCoopOverlayVisibleForTest(
+    const StarboardCtr::TitleOverlayInput& input,
+    const sm3dl::coop::CoopHudSnapshot& snap,
+    float* outJoinPromptAlpha = nullptr) noexcept;
 
 } // namespace Sm3dlSwitch

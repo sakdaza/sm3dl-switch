@@ -55,8 +55,8 @@ void RunBuild(const co::CoopBuild& b) {
     CHECK(!Sm3dlSwitch::Sm3dlCoopHandlesPc(0xFFFF028CU) && !Sm3dlSwitch::Sm3dlCoopHandlesPc(0xFFFF0100U));
     CHECK(!Sm3dlSwitch::Sm3dlCoopOnSettingChanged("cheat_invincible", 1));
 
-    // On: the next Update patches every slot through the host path, and
-    // controller 2 is Player 2's.
+    // On with P2 unjoined: the next Update patches ONLY the minimal Standby tier
+    // (6 slots) through the host path, and controller 2 is Player 2's.
     CHECK(Sm3dlSwitch::Sm3dlCoopOnSettingChanged("coop_enabled", 1));
     CHECK(Sm3dlSwitch::Sm3dlCoopWantsUpdate());
     Sm3dlSwitch::Sm3dlCoopUpdate(mem);
@@ -65,8 +65,9 @@ void RunBuild(const co::CoopBuild& b) {
     for (const co::SlotHook& s : slots) {
         patched += Sm3dlSwitch::Sm3dlCoopHandlesPc(g.Words[s.Slot]) ? 1 : 0;
     }
-    CHECK(patched == static_cast<int>(expectedSlots) && g.GuestRodataWrites == 0 &&
-          g.HostWrites == static_cast<int>(expectedSlots));
+    CHECK(patched == static_cast<int>(co::CoopHooks::kStandbySlotCount) &&
+          g.GuestRodataWrites == 0 &&
+          g.HostWrites == static_cast<int>(co::CoopHooks::kStandbySlotCount));
 
     // A hook with the engine's guest state view: the controller update for a
     // controller that is not controller 0 goes straight to the original.
@@ -76,6 +77,39 @@ void RunBuild(const co::CoopBuild& b) {
     uint32_t next = 0U;
     CHECK(Sm3dlSwitch::Sm3dlCoopExecuteHook(g.Words[b.CtrlUpdate.Slot], state, mem, &next));
     CHECK(next == b.CtrlUpdate.Original && regs[15] == b.CtrlUpdate.Original);
+
+    // P2 joining promotes immediately to all 57 slots on OnV1; P2 leaving demotes
+    // cleanly back to the 6 Standby slots.
+    {
+        constexpr uint32_t kMgr = 0x00410000U;
+        constexpr uint32_t kArr = 0x00410100U;
+        constexpr uint32_t kCtrl0 = 0x00410200U;
+        g.Words[b.ControllerManagerPtr] = kMgr;
+        g.Words[kMgr + co::kMgrControllerArray] = kArr;
+        g.Words[kArr] = kCtrl0;
+        static co::Port1Frame sFeed{};
+        sFeed = {0U, 0.0F, 0.0F, true, true, true};
+        Sm3dlSwitch::Sm3dlCoopSetPort1Source(
+            [](void*) noexcept { return sFeed; }, nullptr);
+        regs[0] = kCtrl0;
+        CHECK(Sm3dlSwitch::Sm3dlCoopExecuteHook(g.Words[b.CtrlUpdate.Slot], state, mem, &next));
+        CHECK(next == b.CtrlUpdate.Original);
+        int activePatched = 0;
+        for (const co::SlotHook& s : slots) {
+            activePatched += Sm3dlSwitch::Sm3dlCoopHandlesPc(g.Words[s.Slot]) ? 1 : 0;
+        }
+        CHECK(activePatched == static_cast<int>(expectedSlots) && g.GuestRodataWrites == 0);
+
+        sFeed = {0U, 0.0F, 0.0F, false, false, false};
+        regs[0] = kCtrl0;
+        CHECK(Sm3dlSwitch::Sm3dlCoopExecuteHook(g.Words[b.CtrlUpdate.Slot], state, mem, &next));
+        int demotedPatched = 0;
+        for (const co::SlotHook& s : slots) {
+            demotedPatched += Sm3dlSwitch::Sm3dlCoopHandlesPc(g.Words[s.Slot]) ? 1 : 0;
+        }
+        CHECK(demotedPatched == static_cast<int>(co::CoopHooks::kStandbySlotCount));
+        Sm3dlSwitch::Sm3dlCoopSetPort1Source(nullptr, nullptr);
+    }
 
     // Off with no Player 2 out: the next Update takes every slot back.
     CHECK(Sm3dlSwitch::Sm3dlCoopOnSettingChanged("coop_enabled", 0));
@@ -177,7 +211,7 @@ void TestUnsupportedBuild() {
     const StarboardCtr::TitleCheatMemory knownMem = known.View();
     CHECK(Sm3dlSwitch::Sm3dlCoopOnSettingChanged("coop_enabled", 1));
     Sm3dlSwitch::Sm3dlCoopUpdate(knownMem);
-    CHECK(known.HostWrites == static_cast<int>(co::CoopHooks::kSlotCount) &&
+    CHECK(known.HostWrites == static_cast<int>(co::CoopHooks::kStandbySlotCount) &&
           StarboardCtr::CoopExtraPorts() == 1U);
     CHECK(Sm3dlSwitch::Sm3dlCoopReadHudSnapshot().Enabled);
     CHECK(Sm3dlSwitch::Sm3dlCoopOnSettingChanged("coop_enabled", 0));
@@ -563,7 +597,8 @@ void TestRealCodeBinProvider() {
         Sm3dlSwitch::Sm3dlCoopUpdate(mem);
         CHECK(StarboardCtr::CoopExtraPorts() == 1U && Sm3dlSwitch::Sm3dlCoopReadHudSnapshot().Enabled &&
               g.GuestRodataWrites == 0 &&
-              g.HostWrites == static_cast<int>(co::CoopHooks::kSlotCount + co::kExecuteTableCapacityPatches.size()));
+              g.HostWrites == static_cast<int>(co::CoopHooks::kStandbySlotCount +
+                                               co::kExecuteTableCapacityPatches.size()));
 
         CHECK(Sm3dlSwitch::Sm3dlCoopOnSettingChanged("coop_enabled", 0));
         Sm3dlSwitch::Sm3dlCoopUpdate(mem);

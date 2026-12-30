@@ -42,7 +42,41 @@ struct Sm3dlCoopHudFastFlags {
     bool Port1Connected = false;
     bool SitsOut = false;
     bool P2Luigi = true;
+    bool HasBubble = false;
+    bool SameChar = false;
+    bool NearOffscreenRisk = false;
+    uint16_t PopBurstSeq16 = 0U;
 };
+
+[[nodiscard]] inline Sm3dlCoopHudFastFlags Sm3dlCoopFastFlagsFromSnapshot(
+    const sm3dl::coop::CoopHudSnapshot& snap) noexcept {
+    Sm3dlCoopHudFastFlags out{};
+    out.Enabled = snap.Enabled;
+    out.InCourse = snap.InCourse;
+    out.HudInPlay = snap.HudInPlay;
+    out.CamValid = snap.CamValid;
+    out.InPause = snap.InPause;
+    out.InMap = snap.InMap;
+    out.Port1Joined = snap.Port1Joined;
+    out.Port1Connected = snap.Port1Connected;
+    out.SitsOut = snap.SitsOut;
+    out.P2Luigi = snap.P2Luigi;
+    out.HasBubble = (snap.BubbledPlayer != 0U);
+    out.SameChar = (snap.P1Luigi == snap.P2Luigi);
+    // Offscreen medallions only trigger when both players are active unbubbled and
+    // >= 400u apart; wake up 60u early (340u) or conservatively if positions are invalid.
+    if (snap.BubbledPlayer == 0U && snap.State == sm3dl::coop::P2State::Active) {
+        if (!snap.P1PosValid || !snap.P2PosValid) {
+            out.NearOffscreenRisk = true;
+        } else {
+            const auto d = snap.P1Pos - snap.P2Pos;
+            const float distSq = d.x * d.x + d.y * d.y + d.z * d.z;
+            out.NearOffscreenRisk = (distSq >= 340.0F * 340.0F);
+        }
+    }
+    out.PopBurstSeq16 = static_cast<uint16_t>(snap.PopBurstSeq & 0xFFFFU);
+    return out;
+}
 
 [[nodiscard]] Sm3dlCoopHudFastFlags Sm3dlCoopReadHudFastFlags() noexcept;
 

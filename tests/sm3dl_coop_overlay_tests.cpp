@@ -840,6 +840,137 @@ int main() {
               "every SM3DL CoopBuild entry supports World Map, Build 6, and triggered platform hooks");
     }
 
+    // 10. Unjoined Standby "P2 [L]+[R]" prompt lifecycle (zero-ImGui idle fast path):
+    //     - Shows during the ~5s intro window EVEN when CamValid == false (V6 unpatched in Standby).
+    //     - Smoothly fades out and sets Visible() == false once elapsed >= 5.0s.
+    //     - Re-arms on 2nd controller connection, pause->unpause, or course re-entry.
+    //     - Joining P2 immediately returns Visible() == true.
+    {
+        Sm3dlSwitch::ResetSm3dlCoopOverlayStateForTest();
+        auto standbySnap = MakeBaseSnapshot();
+        standbySnap.Port1Joined = false;
+        standbySnap.Port1Connected = false;
+        standbySnap.CamValid = false; // V6 is unpatched in Standby!
+        standbySnap.State = sm3dl::coop::P2State::Hidden;
+        standbySnap.Reason = sm3dl::coop::BubbleReason::Waiting;
+
+        // Direct render with CamValid == false still draws the 2D join prompt pill.
+        RecordedCanvas standbyCanvas;
+        Sm3dlSwitch::RenderSm3dlCoopOverlayForTest(standbyCanvas, standbySnap, 1.0);
+        Check(standbyCanvas.HasText("P2") && standbyCanvas.HasText("L") && standbyCanvas.HasText("R") &&
+                  !standbyCanvas.HasText("A"),
+              "unjoined Standby render draws 2D P2 [L]+[R] prompt even when CamValid == false");
+
+        StarboardCtr::TitleOverlayInput in{};
+        in.Seconds = 10.0;
+        float alpha = -1.0F;
+        Check(Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, standbySnap, &alpha) &&
+                  alpha > 0.99F,
+              "unjoined P2 prompt is visible at full alpha on course entry (t=0)");
+
+        in.Seconds = 14.0;
+        Check(Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, standbySnap, &alpha) &&
+                  alpha > 0.99F,
+              "unjoined P2 prompt stays visible during hold window (t=4.0s)");
+
+        in.Seconds = 14.7;
+        Check(Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, standbySnap, &alpha) &&
+                  alpha > 0.05F && alpha < 0.95F,
+              "unjoined P2 prompt smoothly fades out during fade window (t=4.7s)");
+
+        in.Seconds = 15.1;
+        Check(!Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, standbySnap, &alpha) &&
+                  alpha <= 0.001F,
+              "unjoined P2 prompt returns Visible()==false after 5.0s so Switch hits zero-ImGui fast path");
+
+        // Connecting a 2nd Switch controller mid-course re-arms the 5s reminder cleanly.
+        standbySnap.Port1Connected = true;
+        in.Seconds = 20.0;
+        Check(Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, standbySnap, &alpha) &&
+                  alpha > 0.99F,
+              "connecting controller 2 mid-course re-arms the unjoined P2 prompt");
+        in.Seconds = 25.2;
+        Check(!Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, standbySnap, &alpha) &&
+                  alpha <= 0.001F,
+              "re-armed prompt fades back out to Visible()==false after 5.0s");
+
+        // Pause -> unpause re-arms the prompt once, then fades back out.
+        standbySnap.HudInPlay = false;
+        standbySnap.InPause = true;
+        in.Seconds = 30.0;
+        Check(!Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, standbySnap, &alpha),
+              "unjoined pause screen keeps overlay invisible");
+        standbySnap.HudInPlay = true;
+        standbySnap.InPause = false;
+        in.Seconds = 32.0;
+        Check(Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, standbySnap, &alpha) &&
+                  alpha > 0.99F,
+              "unpausing re-arms the unjoined P2 prompt cleanly");
+        in.Seconds = 37.5;
+        Check(!Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, standbySnap, &alpha),
+              "post-unpause prompt fades back out to Visible()==false");
+
+        // Joining P2 immediately makes the course overlay visible (even after prompt faded).
+        auto joinedSnap = standbySnap;
+        joinedSnap.Port1Joined = true;
+        joinedSnap.Port1Connected = true;
+        joinedSnap.CamValid = true;
+        joinedSnap.State = sm3dl::coop::P2State::Active;
+        joinedSnap.P1PosValid = true;
+        joinedSnap.P2PosValid = true;
+        joinedSnap.P1Pos = {0.0F, 0.0F, 0.0F};
+        joinedSnap.P2Pos = {80.0F, 0.0F, 0.0F};
+        in.Seconds = 38.0;
+        in.LivesIconValid = true;
+        in.LivesIconHeightFrac = 0.06F;
+        Check(Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, joinedSnap, &alpha),
+              "joining P2 immediately enables the full course overlay while Lives HUD is visible");
+
+        // 11. Active-2P zero-ImGui fast path: distinct Mario + Luigi close together (< 340u),
+        //     nobody bubbled/popping, and Lives HUD auto-tucked (!LivesIconValid) -> Visible()==false!
+        in.LivesIconValid = false;
+        in.LivesIconHeightFrac = 0.0F;
+        Check(!Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, joinedSnap, &alpha),
+              "active 2P Mario+Luigi nearby with Lives HUD tucked returns Visible()==false (zero-ImGui fast path)");
+
+        // Separation >= 340u (near-offscreen risk) immediately wakes up the overlay!
+        auto farSnap = joinedSnap;
+        farSnap.P2Pos = {350.0F, 0.0F, 0.0F};
+        Check(Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, farSnap, &alpha),
+              "active 2P separation >= 340u immediately enables overlay for off-screen medallions");
+
+        // Same character (Mario+Mario / Luigi+Luigi) always stays visible for P1/P2 overhead pins.
+        auto sameCharSnap = joinedSnap;
+        sameCharSnap.P2Luigi = sameCharSnap.P1Luigi;
+        Check(Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, sameCharSnap, &alpha),
+              "active 2P same-character pairing always stays visible for overhead pins");
+
+        // Floating bubble immediately enables the overlay.
+        auto bubbledSnap = joinedSnap;
+        bubbledSnap.BubbledPlayer = 2U;
+        bubbledSnap.State = sm3dl::coop::P2State::Hidden;
+        Check(Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, bubbledSnap, &alpha),
+              "active 2P bubble immediately enables overlay");
+
+        // Pop burst sequence increment immediately enables the overlay.
+        auto burstSnap = joinedSnap;
+        burstSnap.PopBurstSeq = 1U;
+        Check(Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, burstSnap, &alpha),
+              "active 2P pop burst immediately enables overlay");
+
+        // Disconnected P2 or Sit-Out immediately enables the corner attention badge.
+        auto discSnap = joinedSnap;
+        discSnap.Port1Connected = false;
+        Check(Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, discSnap, &alpha),
+              "active 2P disconnected P2 immediately enables corner badge");
+        auto sitSnap = joinedSnap;
+        sitSnap.SitsOut = true;
+        Check(Sm3dlSwitch::EvaluateSm3dlCoopOverlayVisibleForTest(in, sitSnap, &alpha),
+              "active 2P sitting-out P2 immediately enables corner badge");
+
+        Sm3dlSwitch::ResetSm3dlCoopOverlayStateForTest();
+    }
+
     if (gFailures == 0) {
         std::printf("sm3dl_coop_overlay_tests: %d checks, 0 failures\n", gChecks);
         return EXIT_SUCCESS;

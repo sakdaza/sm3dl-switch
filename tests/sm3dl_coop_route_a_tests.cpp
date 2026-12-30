@@ -89,14 +89,14 @@ int main() {
         CHECK(p.ShouldUpdate());
         p.Update(mem);
         CHECK(cheats.Engine.GetStats().SignatureChecked && !cheats.Engine.GetStats().SignatureMatches);
-        CHECK(PatchedCoopSlots(g, b, p) == static_cast<int>(co::CoopHooks::kSlotCount) &&
+        CHECK(PatchedCoopSlots(g, b, p) == static_cast<int>(co::CoopHooks::kStandbySlotCount) &&
               g.GuestRodataWrites == 0);
 
         // The cheats are idle now; co-op alone keeps the update going, and the
         // cheats get their idle call instead of their update.
         CHECK(!base.ShouldUpdate() && p.ShouldUpdate());
         p.Update(mem);
-        CHECK(PatchedCoopSlots(g, b, p) == static_cast<int>(co::CoopHooks::kSlotCount));
+        CHECK(PatchedCoopSlots(g, b, p) == static_cast<int>(co::CoopHooks::kStandbySlotCount));
 
         // A cheats PC goes to the cheats (no build matched: not handled), a
         // co-op PC to co-op.

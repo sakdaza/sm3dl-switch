@@ -737,6 +737,11 @@ struct CoopOverlayAssets {
     }
 };
 
+constexpr double kUnjoinedPromptHoldSeconds = 4.4;
+constexpr double kUnjoinedPromptFadeSeconds = 0.6;
+constexpr double kUnjoinedPromptTotalSeconds =
+    kUnjoinedPromptHoldSeconds + kUnjoinedPromptFadeSeconds;
+
 struct CoopOverlayRuntime {
     CoopOverlayAssets Assets{};
     bool HideHud = false;
@@ -748,10 +753,19 @@ struct CoopOverlayRuntime {
     float LivesIconCenterYFrac = 0.0F;
     float LivesIconHeightFrac = 0.0F;
     uint32_t LastPopSeq = 0U;
+    double LastInputSec = 0.0;
     double PopBurstStartSec = -10.0;
     starboard::coop::Vec3 PopBurstPos{};
     uint8_t P1OffscreenFrames = 0U;
     uint8_t P2OffscreenFrames = 0U;
+    bool JoinPromptTrackingInit = false;
+    bool PrevJoinPromptEnabled = false;
+    bool PrevJoinPromptInCourse = false;
+    bool PrevJoinPromptHudVisible = false;
+    bool PrevJoinPromptJoined = false;
+    bool PrevJoinPromptConnected = false;
+    double JoinPromptStartSec = -100.0;
+    float JoinPromptAlpha = 0.0F;
 };
 
 [[nodiscard]] constexpr uint32_t ScaleRgba32Alpha(uint32_t rgba, float alphaScale) noexcept {
@@ -1489,14 +1503,106 @@ void DrawAttentionCornerBadge(TitleOverlayCanvas& canvas, const sm3dl::coop::Coo
 }
 
 template <typename SnapT>
-[[nodiscard]] bool ShouldDrawCourseOverlay(const SnapT& snap) noexcept {
-    return snap.Enabled && snap.InCourse && snap.HudInPlay && snap.CamValid;
+[[nodiscard]] bool ShouldDrawJoinedCourseOverlayDirect(const SnapT& snap) noexcept {
+    return snap.Enabled && snap.InCourse && snap.HudInPlay && snap.Port1Joined && snap.CamValid;
+}
+
+[[nodiscard]] bool ShouldDrawJoinedCourseOverlay(const CoopOverlayRuntime& rt,
+                                                 const Sm3dlCoopHudFastFlags& flags) noexcept {
+    if (!ShouldDrawJoinedCourseOverlayDirect(flags)) {
+        return false;
+    }
+    // Zero-ImGui active-2P fast path: when Mario & Luigi are distinct, active,
+    // close together (< 340u), nobody is bubbled/popping, and Nintendo's top-left
+    // Lives HUD has auto-tucked off-screen (!LivesIconValid), all 5 draw functions
+    // emit 0 quads; return false so Switch skips the empty ImGui + GPU UI pass!
+    const bool dualLivesVisible =
+        flags.Port1Connected && !flags.SitsOut && rt.LivesIconValid &&
+        rt.LivesIconHeightFrac > 0.01F && rt.ScopeHudHideProgress < 0.99F;
+    const bool attentionCornerVisible =
+        !flags.Port1Connected || flags.SitsOut;
+    const bool popBurstVisible =
+        (flags.PopBurstSeq16 != static_cast<uint16_t>(rt.LastPopSeq & 0xFFFFU)) ||
+        (rt.LastPopSeq != 0U && rt.LastInputSec >= rt.PopBurstStartSec &&
+         (rt.LastInputSec - rt.PopBurstStartSec) <= 0.42);
+    const bool markersVisible =
+        flags.SameChar || flags.NearOffscreenRisk ||
+        rt.P1OffscreenFrames > 0U || rt.P2OffscreenFrames > 0U;
+    return flags.HasBubble || popBurstVisible || markersVisible ||
+           dualLivesVisible || attentionCornerVisible;
+}
+
+template <typename SnapT>
+[[nodiscard]] bool ShouldDrawUnjoinedCoursePrompt(const SnapT& snap,
+                                                  float joinPromptAlpha,
+                                                  float scopeHudHideProgress = 0.0F) noexcept {
+    return snap.Enabled && snap.InCourse && snap.HudInPlay && !snap.Port1Joined &&
+           joinPromptAlpha > 0.001F && scopeHudHideProgress < 0.99F;
 }
 
 template <typename SnapT>
 [[nodiscard]] bool ShouldDrawDualLivesOnly(const SnapT& snap) noexcept {
     return snap.Enabled && snap.Port1Joined && snap.Port1Connected && !snap.SitsOut &&
            ((snap.InCourse && snap.InPause) || (!snap.InCourse && snap.InMap));
+}
+
+template <typename SnapT>
+void UpdateUnjoinedCoursePrompt(CoopOverlayRuntime& rt, const SnapT& flags,
+                                const TitleOverlayInput& input) noexcept {
+    const float upperFade = std::clamp(input.UpperFadeAlpha, 0.0F, 1.0F);
+    const bool hudVisible =
+        flags.HudInPlay && !input.HideHud && !input.Blocked && upperFade < 0.99F;
+    const bool eligible = flags.Enabled && flags.InCourse && hudVisible && !flags.Port1Joined;
+    if (!eligible) {
+        rt.JoinPromptTrackingInit = true;
+        rt.PrevJoinPromptEnabled = flags.Enabled;
+        rt.PrevJoinPromptInCourse = flags.InCourse;
+        rt.PrevJoinPromptHudVisible = hudVisible;
+        rt.PrevJoinPromptJoined = flags.Port1Joined;
+        rt.PrevJoinPromptConnected = flags.Port1Connected;
+        rt.JoinPromptAlpha = 0.0F;
+        return;
+    }
+    const bool shouldArm =
+        !rt.JoinPromptTrackingInit ||
+        !rt.PrevJoinPromptEnabled ||
+        !rt.PrevJoinPromptInCourse ||
+        !rt.PrevJoinPromptHudVisible ||
+        rt.PrevJoinPromptJoined ||
+        rt.PrevJoinPromptConnected != flags.Port1Connected ||
+        input.Seconds < rt.JoinPromptStartSec;
+    if (shouldArm) {
+        rt.JoinPromptStartSec = input.Seconds;
+    }
+    rt.JoinPromptTrackingInit = true;
+    rt.PrevJoinPromptEnabled = flags.Enabled;
+    rt.PrevJoinPromptInCourse = flags.InCourse;
+    rt.PrevJoinPromptHudVisible = hudVisible;
+    rt.PrevJoinPromptJoined = flags.Port1Joined;
+    rt.PrevJoinPromptConnected = flags.Port1Connected;
+
+    const double elapsed = input.Seconds - rt.JoinPromptStartSec;
+    if (elapsed < kUnjoinedPromptHoldSeconds) {
+        rt.JoinPromptAlpha = 1.0F;
+    } else if (elapsed < kUnjoinedPromptTotalSeconds) {
+        const float t = static_cast<float>(
+            (elapsed - kUnjoinedPromptHoldSeconds) / kUnjoinedPromptFadeSeconds);
+        rt.JoinPromptAlpha = 1.0F - Smoothstep(0.0F, 1.0F, t);
+    } else {
+        rt.JoinPromptAlpha = 0.0F;
+    }
+}
+
+[[nodiscard]] bool IsCoopOverlayVisibleForState(const CoopOverlayRuntime& rt,
+                                                const Sm3dlCoopHudFastFlags& flags) noexcept {
+    if (rt.HideHud || rt.Blocked || rt.UpperFadeAlpha >= 0.99F) {
+        return false;
+    }
+    const bool dualLivesVisible =
+        ShouldDrawDualLivesOnly(flags) && rt.LivesIconValid && rt.LivesIconHeightFrac > 0.01F;
+    return ShouldDrawJoinedCourseOverlay(rt, flags) ||
+           ShouldDrawUnjoinedCoursePrompt(flags, rt.JoinPromptAlpha, rt.ScopeHudHideProgress) ||
+           dualLivesVisible;
 }
 
 template <typename SnapT>
@@ -1545,8 +1651,10 @@ TitleOverlayInputResult HandleCoopOverlayInput(const TitleOverlayInput& input) n
     rt.LivesIconRightFrac = input.LivesIconRightFrac;
     rt.LivesIconCenterYFrac = input.LivesIconCenterYFrac;
     rt.LivesIconHeightFrac = input.LivesIconHeightFrac;
+    rt.LastInputSec = input.Seconds;
     // Lock-free atomic read: avoids locking HudLock & copying 220B CoopHudSnapshot every frame.
     const auto flags = Sm3dlCoopReadHudFastFlags();
+    UpdateUnjoinedCoursePrompt(rt, flags, input);
     // Start background decoding early while on Title/World Map so sprites are
     // already staged before entering a course (zero live-frame hitch).
     if (flags.Enabled) {
@@ -1560,28 +1668,27 @@ TitleOverlayInputResult HandleCoopOverlayInput(const TitleOverlayInput& input) n
 
 bool IsCoopOverlayVisible() noexcept {
     const auto& rt = Overlay();
-    if (rt.HideHud || rt.Blocked || rt.UpperFadeAlpha >= 0.99F) {
-        return false;
-    }
     const auto flags = Sm3dlCoopReadHudFastFlags();
-    return ShouldDrawCourseOverlay(flags) || ShouldDrawDualLivesOnly(flags);
+    return IsCoopOverlayVisibleForState(rt, flags);
 }
 
 void DrawCoopOverlay(TitleOverlayCanvas& canvas, double seconds) noexcept {
     auto& rt = Overlay();
-    if (rt.HideHud || rt.Blocked || rt.UpperFadeAlpha >= 0.99F) {
-        return;
-    }
     const auto flags = Sm3dlCoopReadHudFastFlags();
-    if (!ShouldDrawCourseOverlay(flags) && !ShouldDrawDualLivesOnly(flags)) {
+    if (!IsCoopOverlayVisibleForState(rt, flags)) {
         rt.P1OffscreenFrames = 0U;
         rt.P2OffscreenFrames = 0U;
         return;
     }
     const auto snap = Sm3dlCoopReadHudSnapshot(StarboardCtr::TitleOverlayVisualAlpha());
-    const bool courseActive = ShouldDrawCourseOverlay(snap);
-    const bool dualLivesOnly = !courseActive && ShouldDrawDualLivesOnly(snap);
-    if (!courseActive && !dualLivesOnly) {
+    const auto snapFlags = Sm3dlCoopFastFlagsFromSnapshot(snap);
+    const bool joinedCourseActive = ShouldDrawJoinedCourseOverlay(rt, snapFlags);
+    const bool unjoinedPromptActive =
+        !joinedCourseActive &&
+        ShouldDrawUnjoinedCoursePrompt(snap, rt.JoinPromptAlpha, rt.ScopeHudHideProgress);
+    const bool dualLivesOnly =
+        !joinedCourseActive && !unjoinedPromptActive && ShouldDrawDualLivesOnly(snap);
+    if (!joinedCourseActive && !unjoinedPromptActive && !dualLivesOnly) {
         rt.P1OffscreenFrames = 0U;
         rt.P2OffscreenFrames = 0U;
         return;
@@ -1594,6 +1701,17 @@ void DrawCoopOverlay(TitleOverlayCanvas& canvas, double seconds) noexcept {
         rt.P1OffscreenFrames = 0U;
         rt.P2OffscreenFrames = 0U;
         DrawDualLivesPartnerIcon(canvas, snap, rt, rt.Assets, s, 0.0F, fadeVis);
+        return;
+    }
+
+    const float scopeVis = 1.0F - Smoothstep(0.0F, 1.0F, rt.ScopeHudHideProgress);
+    const float hudAlpha = scopeVis * fadeVis;
+
+    if (unjoinedPromptActive) {
+        rt.P1OffscreenFrames = 0U;
+        rt.P2OffscreenFrames = 0U;
+        DrawAttentionCornerBadge(canvas, snap, rt.Assets, seconds, s,
+                                 hudAlpha * rt.JoinPromptAlpha);
         return;
     }
 
@@ -1611,8 +1729,6 @@ void DrawCoopOverlay(TitleOverlayCanvas& canvas, double seconds) noexcept {
     // 3. Top-left dual Mario + Luigi Lives HUD partner face and bottom-right corner badge.
     // Smoothly fade out in lockstep with binoculars/scope entry and white screen transitions
     // so HUD elements never overlap scope prompts or sit over solid white.
-    const float scopeVis = 1.0F - Smoothstep(0.0F, 1.0F, rt.ScopeHudHideProgress);
-    const float hudAlpha = scopeVis * fadeVis;
     DrawDualLivesPartnerIcon(canvas, snap, rt, rt.Assets, s, rt.ScopeHudHideProgress, hudAlpha);
     DrawAttentionCornerBadge(canvas, snap, rt.Assets, seconds, s, hudAlpha);
 }
@@ -1621,6 +1737,12 @@ void ShutdownCoopOverlay() noexcept {
     auto& rt = Overlay();
     rt.P1OffscreenFrames = 0U;
     rt.P2OffscreenFrames = 0U;
+    rt.LastPopSeq = 0U;
+    rt.LastInputSec = 0.0;
+    rt.PopBurstStartSec = -10.0;
+    rt.JoinPromptTrackingInit = false;
+    rt.JoinPromptStartSec = -100.0;
+    rt.JoinPromptAlpha = 0.0F;
     rt.Assets.Release();
 }
 
@@ -1647,9 +1769,12 @@ void RenderSm3dlCoopOverlayForTest(StarboardCtr::TitleOverlayCanvas& canvas,
                                    const sm3dl::coop::CoopHudSnapshot& snap,
                                    double seconds, float cameraZoom) noexcept {
     auto& rt = Overlay();
-    const bool courseActive = ShouldDrawCourseOverlay(snap);
-    const bool dualLivesOnly = !courseActive && ShouldDrawDualLivesOnly(snap);
-    if (!courseActive && !dualLivesOnly) {
+    const bool joinedCourseActive = ShouldDrawJoinedCourseOverlayDirect(snap);
+    const bool unjoinedPromptActive =
+        !joinedCourseActive && ShouldDrawUnjoinedCoursePrompt(snap, 1.0F, 0.0F);
+    const bool dualLivesOnly =
+        !joinedCourseActive && !unjoinedPromptActive && ShouldDrawDualLivesOnly(snap);
+    if (!joinedCourseActive && !unjoinedPromptActive && !dualLivesOnly) {
         rt.P1OffscreenFrames = 0U;
         rt.P2OffscreenFrames = 0U;
         return;
@@ -1662,12 +1787,65 @@ void RenderSm3dlCoopOverlayForTest(StarboardCtr::TitleOverlayCanvas& canvas,
         DrawDualLivesPartnerIcon(canvas, snap, rt, rt.Assets, s, 0.0F, 1.0F);
         return;
     }
+    if (unjoinedPromptActive) {
+        rt.P1OffscreenFrames = 0U;
+        rt.P2OffscreenFrames = 0U;
+        DrawAttentionCornerBadge(canvas, snap, rt.Assets, seconds, s, 1.0F);
+        return;
+    }
     const CameraProjection cam = MakeCameraProjection(snap, canvas.Width(), canvas.Height(), cameraZoom);
     DrawSoapBubble3D(canvas, snap, cam, rt.Assets, seconds, s);
     DrawPopBurst3D(canvas, snap, cam, rt, seconds, s);
     DrawPlayerMarkersOrOffscreen(canvas, snap, cam, rt, rt.Assets, seconds, s);
     DrawDualLivesPartnerIcon(canvas, snap, rt, rt.Assets, s, 0.0F, 1.0F);
     DrawAttentionCornerBadge(canvas, snap, rt.Assets, seconds, s);
+}
+
+void ResetSm3dlCoopOverlayStateForTest() noexcept {
+    auto& rt = Overlay();
+    rt.HideHud = false;
+    rt.Blocked = false;
+    rt.ScopeHudHideProgress = 0.0F;
+    rt.UpperFadeAlpha = 0.0F;
+    rt.LivesIconValid = false;
+    rt.LivesIconRightFrac = 0.0F;
+    rt.LivesIconCenterYFrac = 0.0F;
+    rt.LivesIconHeightFrac = 0.0F;
+    rt.LastPopSeq = 0U;
+    rt.LastInputSec = 0.0;
+    rt.PopBurstStartSec = -10.0;
+    rt.P1OffscreenFrames = 0U;
+    rt.P2OffscreenFrames = 0U;
+    rt.JoinPromptTrackingInit = false;
+    rt.PrevJoinPromptEnabled = false;
+    rt.PrevJoinPromptInCourse = false;
+    rt.PrevJoinPromptHudVisible = false;
+    rt.PrevJoinPromptJoined = false;
+    rt.PrevJoinPromptConnected = false;
+    rt.JoinPromptStartSec = -100.0;
+    rt.JoinPromptAlpha = 0.0F;
+}
+
+bool EvaluateSm3dlCoopOverlayVisibleForTest(
+    const StarboardCtr::TitleOverlayInput& input,
+    const sm3dl::coop::CoopHudSnapshot& snap,
+    float* outJoinPromptAlpha) noexcept {
+    auto& rt = Overlay();
+    rt.HideHud = input.HideHud;
+    rt.Blocked = input.Blocked;
+    rt.ScopeHudHideProgress = std::clamp(input.ScopeHudHideProgress, 0.0F, 1.0F);
+    rt.UpperFadeAlpha = std::clamp(input.UpperFadeAlpha, 0.0F, 1.0F);
+    rt.LivesIconValid = input.LivesIconValid;
+    rt.LivesIconRightFrac = input.LivesIconRightFrac;
+    rt.LivesIconCenterYFrac = input.LivesIconCenterYFrac;
+    rt.LivesIconHeightFrac = input.LivesIconHeightFrac;
+    rt.LastInputSec = input.Seconds;
+    const auto flags = Sm3dlCoopFastFlagsFromSnapshot(snap);
+    UpdateUnjoinedCoursePrompt(rt, flags, input);
+    if (outJoinPromptAlpha != nullptr) {
+        *outJoinPromptAlpha = rt.JoinPromptAlpha;
+    }
+    return IsCoopOverlayVisibleForState(rt, flags);
 }
 
 } // namespace Sm3dlSwitch

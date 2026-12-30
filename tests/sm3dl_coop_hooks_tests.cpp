@@ -5081,6 +5081,43 @@ void TestWorldMapPartnerFollow(const co::CoopBuild& b) {
         r.H.Update(g.M);
         CHECK(!r.H.Installed() && r.H.MapPlayer2() == 0U && Clean(g));
     }
+
+    // 3. World Map Standby -> Join -> Leave toggles CourseSelectMove cleanly.
+    {
+        Guest g(b);
+        co::CoopHooks h{ModelConfig()};
+        g.H = &h;
+        PortFeed feed;
+        feed.Next = {0U, 0.0F, 0.0F, false, false, false};
+        h.SetPort1(feed.Next);
+        h.SetPort1Source(&PortFeed::Get, &feed);
+        CHECK(h.Install(g.M) && !h.Active2pInstalled());
+        MapEnv env;
+        wireWorldMap(g, env);
+        g.M.S(g.Save + co::kSaveLuigiFlag, 0U);
+        (void)spawnMapP1(g, env, 1U);
+        CHECK(h.MapPlayer2() != 0U && !h.MapPlayer2Visible());
+        CHECK(!h.Active2pInstalled() && !h.HandlesPc(g.M.W(b.CourseSelectMove.Slot)));
+        g.CallVirtual(env.MapScene, 0x18U, {});
+        CHECK(env.MapUpdateCalls == 0U && !h.MapPlayer2Visible());
+
+        // P2 joins -> OnV1 promotes CourseSelectMove immediately before movement runs!
+        const uint32_t ctrl0 = g.M.W(g.M.W(g.Mgr + co::kMgrControllerArray));
+        feed.Next = {0U, 0.0F, 0.0F, true, true, true};
+        g.CallVirtual(ctrl0, co::kVtCtrlUpdate, {});
+        CHECK(h.Active2pInstalled() && h.HandlesPc(g.M.W(b.CourseSelectMove.Slot)));
+        g.CallVirtual(env.MapScene, 0x18U, {});
+        CHECK(h.MapPlayer2Visible() && env.MapUpdateCalls == 1U);
+
+        // P2 leaves -> CourseSelectMove stays armed until OnMapMove hides P2, then demotes!
+        feed.Next = {0U, 0.0F, 0.0F, false, false, false};
+        g.CallVirtual(ctrl0, co::kVtCtrlUpdate, {});
+        CHECK(h.Active2pInstalled() && h.MapPlayer2Visible());
+        g.CallVirtual(env.MapScene, 0x18U, {});
+        CHECK(!h.MapPlayer2Visible());
+        g.CallVirtual(ctrl0, co::kVtCtrlUpdate, {});
+        CHECK(!h.Active2pInstalled() && !h.HandlesPc(g.M.W(b.CourseSelectMove.Slot)) && Clean(g));
+    }
 }
 
 // Polish pass: Vertical leash (MaxVerticalSep) + time-based P1 pipe bind leadership (3.5s at 60 Hz).
@@ -6895,6 +6932,270 @@ void TestWorld5CastleLavaActionGraphRecovery(const co::CoopBuild& b) {
     CHECK(!r.H.Player1Bubbled() && !g.Dead(p1) && Clean(g));
 }
 
+void TestStandbyTwoTierHooks(const co::CoopBuild& b) {
+    // 1. Standby install with P2 unjoined patches ONLY the 6 minimal Standby slots
+    //    and leaves all 51 hot gameplay/actor/camera/audio slots unpatched!
+    const uint32_t standbySlots[] = {
+        b.CtrlUpdate.Slot,       b.PlayerInit.Slot,        b.PlayerMovement.Slot,
+        b.StageSceneDelete.Slot, b.PlayerModelAppear.Slot, b.CourseSelectDtor.Slot,
+    };
+    static_assert(std::size(standbySlots) == co::CoopHooks::kStandbySlotCount);
+    const uint32_t hotActive2pSlots[] = {
+        b.CtrlSample.Slot,         b.PlayerAttackSensor.Slot, b.PlayerReceiveMsg.Slot,
+        b.LookAtCalcView.Slot,     b.LookAtCalcViewSub.Slot,  b.GrabFilter[0].Slot,
+        b.PoleMove.Slot,           b.RopeMove.Slot,           b.TreeAMove.Slot,
+        b.CourseSelectMove.Slot,   b.StateIsJump.Slot,        b.LuigiVoiceApply.Slot,
+        b.MarioVoiceApply.Slot,    b.DokanMove.Slot,          b.WarpCubeMove.Slot,
+        b.WarpDoorMove.Slot,       b.ItemStockNrvWait.Slot,   b.TrampolineMove.Slot,
+        b.TrampolineControl.Slot,  b.BlockNoteMove.Slot,      b.GoalPoleMove.Slot,
+        b.PlayerSeStartSe.Slot,    b.RailMoveMove.Slot,       b.KeyMoveMove.Slot,
+    };
+    auto countAllPatched = [&](Guest& g, const co::CoopHooks& h) {
+        std::vector<uint32_t> all = {
+            b.CtrlUpdate.Slot,       b.CtrlSample.Slot,        b.PlayerInit.Slot,
+            b.PlayerMovement.Slot,   b.PlayerAttackSensor.Slot, b.PlayerReceiveMsg.Slot,
+            b.LookAtCalcView.Slot,   b.LookAtCalcViewSub.Slot, b.StageSceneDelete.Slot,
+            b.PoleMove.Slot,         b.RopeMove.Slot,          b.TreeAMove.Slot,
+            b.PlayerModelAppear.Slot, b.CourseSelectMove.Slot, b.CourseSelectDtor.Slot,
+            b.TreeAChildUpdate.Slot, b.TreeACalcAnim.Slot,     b.TelescopeMove.Slot,
+            b.TelescopeCalcAnim.Slot, b.StateIsJump.Slot,      b.LuigiVoiceApply.Slot,
+            b.MarioVoiceApply.Slot,  b.KillerGeneratorMove.Slot, b.DokanMove.Slot,
+            b.DokanReceiveMsg.Slot,  b.DokanWorldWarpMove.Slot, b.DokanWorldWarpReceiveMsg.Slot,
+            b.WarpCubeMove.Slot,     b.WarpCubeReceiveMsg.Slot, b.WarpDoorMove.Slot,
+            b.WarpDoorReceiveMsg.Slot, b.ItemStockNrvWait.Slot, b.RopeReceiveMsg.Slot,
+            b.PoleReceiveMsg.Slot,   b.TreeAReceiveMsg.Slot,   b.TelescopeReceiveMsg.Slot,
+            b.TrampolineMove.Slot,   b.TrampolineReceiveMsg.Slot, b.TrampolineControl.Slot,
+            b.BlockNoteMove.Slot,    b.BlockNoteReceiveMsg.Slot, b.GoalPoleMove.Slot,
+            b.GoalPoleReceiveMsg.Slot, b.PlayerSeStartSe.Slot, b.RailMoveMove.Slot,
+            b.KeyMoveMove.Slot,      b.SwingLiftReceiveMsg.Slot, b.BoneCoasterReceiveMsg.Slot,
+        };
+        for (const co::SlotHook& f : b.GrabFilter) {
+            all.push_back(f.Slot);
+        }
+        CHECK(all.size() == co::CoopHooks::kSlotCount);
+        std::size_t n = 0U;
+        for (uint32_t s : all) {
+            if (h.HandlesPc(g.M.W(s))) {
+                ++n;
+            }
+        }
+        return n;
+    };
+
+    {
+        co::HookConfig cfg = ModelConfig();
+        cfg.CourseIntroHudDelaySteps = 4U;
+        Guest g(b);
+        co::CoopHooks h{cfg};
+        g.H = &h;
+        PortFeed feed;
+        feed.Next = {0U, 0.0F, 0.0F, false, false, false};
+        h.SetPort1(feed.Next);
+        h.SetPort1Source(&PortFeed::Get, &feed);
+        CHECK(h.Install(g.M));
+        CHECK(h.Installed() && !h.Active2pInstalled());
+        CHECK(countAllPatched(g, h) == co::CoopHooks::kStandbySlotCount);
+        for (uint32_t s : standbySlots) {
+            CHECK(h.HandlesPc(g.M.W(s)));
+        }
+        for (uint32_t s : hotActive2pSlots) {
+            CHECK(!h.HandlesPc(g.M.W(s)));
+        }
+
+        // 2. Entering a course in Standby keeps Active-2P unpatched, skips V6 camera reads,
+        //    updates HudInPlay on intro/pause transitions, and stops bumping FrameSeq while idle.
+        g.CreateCourse();
+        g.Frames(25);
+        CHECK(h.Player2() != 0U && h.State() == co::P2State::Hidden);
+        CHECK(!h.Active2pInstalled() && countAllPatched(g, h) == co::CoopHooks::kStandbySlotCount);
+        CHECK(h.HudSnapshot().InCourse && h.HudSnapshot().HudInPlay && !h.HudSnapshot().CamValid);
+        CHECK(h.Stats().CameraFramed == 0U);
+        const uint64_t seqBeforeIdle = h.HudSnapshot().FrameSeq;
+        g.Frames(10);
+        CHECK(h.HudSnapshot().FrameSeq == seqBeforeIdle);
+
+        // Pause & unpause still update HudInPlay / InPause cleanly in Standby.
+        g.SetSceneNerve(b.CourseNervePlay + 0x10U);
+        g.Frame();
+        CHECK(h.HudSnapshot().InPause && !h.HudSnapshot().HudInPlay);
+        g.SetSceneNerve(b.CourseNervePlay);
+        g.Frame();
+        CHECK(!h.HudSnapshot().InPause && h.HudSnapshot().HudInPlay);
+
+        // Early guards on hot handlers perform ZERO guest RAM reads while P2 is hidden/waiting.
+        const uint32_t dummyObj = g.Alloc(0x100U);
+        const uint32_t guardedPcs[] = {
+            h.Pc(co::CoopHooks::kTrampolineMove),
+            h.Pc(co::CoopHooks::kTrampolineControl),
+            h.Pc(co::CoopHooks::kBlockNoteMove),
+            h.Pc(co::CoopHooks::kGoalPoleMove),
+            h.Pc(co::CoopHooks::kDokanMove),
+            h.Pc(co::CoopHooks::kDokanWorldWarpMove),
+            h.Pc(co::CoopHooks::kWarpCubeMove),
+            h.Pc(co::CoopHooks::kWarpDoorMove),
+        };
+        for (uint32_t hookPc : guardedPcs) {
+            uint32_t regs[16]{};
+            regs[0] = dummyObj;
+            regs[14] = 0x00100500U;
+            uint32_t next = 0U;
+            const uint64_t readsBefore = g.M.ReadCount;
+            CHECK(h.ExecuteHook(hookPc, regs, g.M, &next) && next != 0U &&
+                  g.M.ReadCount == readsBefore);
+        }
+        {
+            uint32_t regs[16]{};
+            regs[0] = g.MainCam;
+            regs[14] = b.CameraMainReturnPc;
+            uint32_t next = 0U;
+            const uint64_t readsBefore = g.M.ReadCount;
+            CHECK(h.ExecuteHook(h.Pc(co::CoopHooks::kV6), regs, g.M, &next) &&
+                  next == b.LookAtCalcView.Original && g.M.ReadCount == readsBefore);
+        }
+
+        // 3. Standby savestate restore (SyncSlots) preserves the 6 Standby slots without
+        //    spurious revert or unwanted Active-2P patching.
+        {
+            const co::PersistBlock saved = h.SaveState();
+            const Guest snap = g;
+            Guest g2 = snap;
+            co::CoopHooks h2{cfg};
+            g2.H = &h2;
+            h2.SetPort1({0U, 0.0F, 0.0F, false, false, false});
+            h2.NoteStateRestored(g2.M, &saved);
+            CHECK(h2.Installed() && !h2.Active2pInstalled());
+            CHECK(countAllPatched(g2, h2) == co::CoopHooks::kStandbySlotCount);
+        }
+
+        // 4. Mid-course P2 join immediately promotes ALL 57 slots on the very first step!
+        feed.Next = {0x1U, 0.5F, 0.0F, true, true, true};
+        g.Frame();
+        CHECK(h.Active2pInstalled() && countAllPatched(g, h) == co::CoopHooks::kSlotCount);
+        for (uint32_t s : hotActive2pSlots) {
+            CHECK(h.HandlesPc(g.M.W(s)));
+        }
+        g.Frames(10);
+        CHECK(h.State() == co::P2State::Active && h.HudSnapshot().CamValid &&
+              h.Stats().CameraFramed > 0U && Clean(g));
+
+        // 5. P2 leaving cleanly demotes back to the 6 Standby slots once hidden and settled.
+        feed.Next = {0U, 0.0F, 0.0F, false, false, false};
+        for (int i = 0; i < 600 && h.Active2pInstalled(); ++i) {
+            g.Frame();
+        }
+        CHECK(h.Installed() && !h.Active2pInstalled());
+        CHECK(countAllPatched(g, h) == co::CoopHooks::kStandbySlotCount);
+        CHECK(!h.HudSnapshot().CamValid && h.State() == co::P2State::Hidden && Clean(g));
+        for (uint32_t s : hotActive2pSlots) {
+            CHECK(!h.HandlesPc(g.M.W(s)));
+        }
+    }
+}
+
+void TestActive2pFastPaths(const co::CoopBuild& b) {
+    Rig r(b);
+    Guest& g = r.G;
+    g.CreateCourse();
+    g.Frames(3);
+    const uint32_t p2 = r.H.Player2();
+    CHECK(r.H.State() == co::P2State::Active && r.H.Active2pInstalled());
+
+    // 1. Moving (non-StandBy) RailMoveMapParts skips TransAddr + ReadVec + IsActorDeadFlag
+    //    (<= 2 guest reads total when no StandBy platforms are tracked!).
+    if (b.RailMoveMove.Slot != 0U && b.RailMoveNrvStandBy != 0U) {
+        const uint32_t plat = g.Alloc(0x80U);
+        const uint32_t keeper = g.Alloc(0x10U);
+        g.M.S(plat + co::kActorNerveKeeper, keeper);
+        g.M.S(keeper + co::kKeeperNerve, b.RailMoveNrvStandBy + 0x10U); // already moving
+        // Warm mStepCacheFrame for current frame via one call, then verify 2nd moving platform.
+        uint32_t regs[16]{};
+        regs[0] = plat;
+        regs[14] = 0x00100500U;
+        uint32_t next = 0U;
+        CHECK(r.H.ExecuteHook(r.H.Pc(co::CoopHooks::kRailMoveMove), regs, g.M, &next) &&
+              next == b.RailMoveMove.Original);
+        const uint64_t readsBefore = g.M.ReadCount;
+        CHECK(r.H.ExecuteHook(r.H.Pc(co::CoopHooks::kRailMoveMove), regs, g.M, &next) &&
+              next == b.RailMoveMove.Original);
+        CHECK((g.M.ReadCount - readsBefore) <= 2U);
+    }
+
+    // 2. Unbound Pole/Rope/TreeAChild checks objBinder FIRST (1 guest read, never reads mP2+kPlayerBinder).
+    {
+        const uint32_t pole = g.Alloc(0x80U);
+        g.M.S(pole + co::kPoleBinder, 0U);
+        const uint32_t rope = g.Alloc(0x140U);
+        g.M.S(rope + co::kRopeBinder, 0U);
+        const uint32_t child = g.Alloc(0x40U);
+        g.M.S(child + co::kTreeAChildBinder, 0U);
+        for (const auto& pair : std::array<std::pair<uint32_t, uint32_t>, 3>{{
+                 {co::CoopHooks::kClimbPole, pole},
+                 {co::CoopHooks::kClimbRope, rope},
+                 {co::CoopHooks::kClimbTreeAChild, child},
+             }}) {
+            uint32_t regs[16]{};
+            regs[0] = pair.second;
+            regs[14] = 0x00100500U;
+            uint32_t next = 0U;
+            const uint64_t readsBefore = g.M.ReadCount;
+            CHECK(r.H.ExecuteHook(r.H.Pc(pair.first), regs, g.M, &next) && next != 0U);
+            CHECK((g.M.ReadCount - readsBefore) == 1U);
+        }
+    }
+
+    // 3. Steady active-2P gameplay throttles continuous WriteMirror() writes (0 mirror writes
+    //    on intermediate steady Update() calls), while discrete transitions flush immediately!
+    {
+        r.H.Update(g.M);
+        const uint64_t writesBefore = g.M.GuestWriteCount;
+        // Move P2 slightly on steady frames 1..5 -> Update() must perform 0 mirror writes!
+        for (int i = 0; i < 5; ++i) {
+            g.M.SV(g.Trans(p2), g.Pos(p2) + sc::Vec3{4.0F, 0.0F, 0.0F});
+            g.Frame();
+        }
+        const uint64_t writesDuringSteadyUpdateStart = g.M.GuestWriteCount;
+        r.H.Update(g.M);
+        CHECK(g.M.GuestWriteCount == writesDuringSteadyUpdateStart && writesBefore <= writesDuringSteadyUpdateStart);
+
+        // Discrete state change (manual bubble) flushes guest mirror IMMEDIATELY!
+        r.H.SetPort1({co::kGameBubbleChordMask, 0.0F, 0.0F, true, true, true});
+        g.Frame();
+        r.H.SetPort1({0U, 0.0F, 0.0F, true, true, true});
+        r.H.Update(g.M);
+        const uint32_t mirrorAt = co::kP2MirrorOffset;
+        CHECK(r.H.State() == co::P2State::Hidden &&
+              g.M.W(p2 + mirrorAt) == co::PersistBlock::kMagic &&
+              (g.M.W(p2 + mirrorAt + 28U) & 0xFFU) == static_cast<uint32_t>(co::P2State::Hidden));
+    }
+
+    // 4. Cached per-course singleton & SeSystem voice slots cut ScopeP2 reads cleanly.
+    {
+        Rig r2(b);
+        Guest& g2 = r2.G;
+        g2.CreateCourse();
+        g2.Frame();
+        const uint32_t p2b = r2.H.Player2();
+        uint32_t regs[16]{};
+        regs[0] = p2b;
+        regs[14] = 0x00100700U;
+        uint32_t next = 0U;
+        // Warm cache on first AttackSensor scope entry, then measure second entry.
+        CHECK(r2.H.ExecuteHook(r2.H.Pc(co::CoopHooks::kV5Attack), regs, g2.M, &next));
+        CHECK(r2.H.ExecuteHook(r2.H.Pc(co::CoopHooks::kScopePost), regs, g2.M, &next));
+        const uint64_t readsBefore = g2.M.ReadCount;
+        regs[0] = p2b;
+        regs[14] = 0x00100700U;
+        CHECK(r2.H.ExecuteHook(r2.H.Pc(co::CoopHooks::kV5Attack), regs, g2.M, &next));
+        const uint64_t enterReads = g2.M.ReadCount - readsBefore;
+        // Previously 22+ reads (PadArray/App/ConstHolder x2 + ResolveVoiceSlots 6 + mP1World 3 + Scope 7);
+        // with per-course cache + resolved pointers it drops to <= 12 reads!
+        CHECK(enterReads <= 12U);
+        CHECK(g2.M.W(g2.SeSub4 + co::kSeSub4VoiceFn) == b.LuigiVoiceFn);
+        CHECK(r2.H.ExecuteHook(r2.H.Pc(co::CoopHooks::kScopePost), regs, g2.M, &next));
+        CHECK(g2.M.W(g2.SeSub4 + co::kSeSub4VoiceFn) == b.MarioVoiceFn && Clean(g2));
+    }
+}
+
 void TestRealCodeBinParity() {
     const char* dirEnv = std::getenv("SM3DL_TEST_CODE_DIR");
     if (dirEnv == nullptr || dirEnv[0] == '\0') {
@@ -7098,6 +7399,10 @@ int main() {
          TestBubbleCenteringAndPopGbaTemp9And10},
         {"World 5 Castle Lava / PlayerActionDieOver action-graph recovery",
          TestWorld5CastleLavaActionGraphRecovery},
+        {"Standby vs Active-2P two-tier hook installation and demotion",
+         TestStandbyTwoTierHooks},
+        {"Active-2P hot-path caches, early guards, and mirror throttle",
+         TestActive2pFastPaths},
     };
     for (const co::CoopBuild& build : co::kCoopBuilds) {
         for (const Case& c : cases) {
