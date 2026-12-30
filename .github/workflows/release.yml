@@ -407,6 +407,7 @@ jobs:
             git
             bison
             flex
+            patch
 
       - name: Build starboard-shader-pack (Windows x64)
         if: ${{ matrix.slug == 'windows-x64' }}
@@ -521,7 +522,7 @@ jobs:
               export DEBIAN_FRONTEND=noninteractive
               PKGS=(g++ cmake ninja-build ca-certificates)
               if [ ! -s /uam/lib/libuam.a ]; then
-                PKGS+=(meson bison flex python3-mako git)
+                PKGS+=(meson bison flex python3-mako git patch)
               fi
               apt-get update -qq
               apt-get install -y -qq --no-install-recommends "${PKGS[@]}"
