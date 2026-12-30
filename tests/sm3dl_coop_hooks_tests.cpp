@@ -707,6 +707,20 @@ class Guest {
                 M.S(h + co::kConstHolderActive, luigi != 0U ? B.LuigiConst : B.MarioConst);
                 M.S(B.PlayerConstHolderPtr, h);
             }
+            // Model real SM3DL PlayerActor::init overwriting SeSystem's global Mario/Luigi
+            // voice dispatch pointers based on SaveFile::mIsLuigi (only when SeSystem holds
+            // a valid Mario/Luigi pointer so corrupted-table safety tests remain untouched).
+            if (B.MarioVoiceFn != 0U && B.LuigiVoiceFn != 0U && B.MarioVoiceTbl != 0U &&
+                B.LuigiVoiceTbl != 0U) {
+                const uint32_t curFn = M.W(SeSub4 + co::kSeSub4VoiceFn);
+                if (curFn == B.MarioVoiceFn || curFn == B.LuigiVoiceFn) {
+                    const uint32_t fn = luigi != 0U ? B.LuigiVoiceFn : B.MarioVoiceFn;
+                    const uint32_t tbl = luigi != 0U ? B.LuigiVoiceTbl : B.MarioVoiceTbl;
+                    M.S(SeSub4 + co::kSeSub4VoiceFn, fn);
+                    M.S(SeSub40 + co::kSeSub40VoiceTbl, tbl);
+                    M.S(SeSub20 + co::kSeSub20VoiceTbl, tbl);
+                }
+            }
             M.S(p + kRecInit, 1U);
             M.S(p + kRecLuigi, luigi);
             M.S(p + kRecInfo, Cpu[1]);
@@ -7003,11 +7017,18 @@ void TestStandbyTwoTierHooks(const co::CoopBuild& b) {
         }
 
         // 2. Entering a course in Standby keeps Active-2P unpatched, skips V6 camera reads,
+        //    restores SeSystem voice slots back to P1 Mario (never leaking P2 Luigi's voice!),
         //    updates HudInPlay on intro/pause transitions, and stops bumping FrameSeq while idle.
         g.CreateCourse();
+        CHECK(g.M.W(g.SeSub4 + co::kSeSub4VoiceFn) == b.MarioVoiceFn);
+        CHECK(g.M.W(g.SeSub40 + co::kSeSub40VoiceTbl) == b.MarioVoiceTbl);
+        CHECK(g.M.W(g.SeSub20 + co::kSeSub20VoiceTbl) == b.MarioVoiceTbl);
         g.Frames(25);
         CHECK(h.Player2() != 0U && h.State() == co::P2State::Hidden);
         CHECK(!h.Active2pInstalled() && countAllPatched(g, h) == co::CoopHooks::kStandbySlotCount);
+        CHECK(g.M.W(g.SeSub4 + co::kSeSub4VoiceFn) == b.MarioVoiceFn);
+        CHECK(g.M.W(g.SeSub40 + co::kSeSub40VoiceTbl) == b.MarioVoiceTbl);
+        CHECK(g.M.W(g.SeSub20 + co::kSeSub20VoiceTbl) == b.MarioVoiceTbl);
         CHECK(h.HudSnapshot().InCourse && h.HudSnapshot().HudInPlay && !h.HudSnapshot().CamValid);
         CHECK(h.Stats().CameraFramed == 0U);
         const uint64_t seqBeforeIdle = h.HudSnapshot().FrameSeq;
@@ -7078,17 +7099,46 @@ void TestStandbyTwoTierHooks(const co::CoopBuild& b) {
         CHECK(h.State() == co::P2State::Active && h.HudSnapshot().CamValid &&
               h.Stats().CameraFramed > 0U && Clean(g));
 
-        // 5. P2 leaving cleanly demotes back to the 6 Standby slots once hidden and settled.
+        // 5. P2 leaving cleanly demotes back to the 6 Standby slots once hidden and settled,
+        //    and leaves SeSystem voice slots on P1 Mario.
+        g.M.S(g.SeSub4 + co::kSeSub4VoiceFn, b.LuigiVoiceFn);
+        g.M.S(g.SeSub40 + co::kSeSub40VoiceTbl, b.LuigiVoiceTbl);
+        g.M.S(g.SeSub20 + co::kSeSub20VoiceTbl, b.LuigiVoiceTbl);
         feed.Next = {0U, 0.0F, 0.0F, false, false, false};
         for (int i = 0; i < 600 && h.Active2pInstalled(); ++i) {
             g.Frame();
         }
         CHECK(h.Installed() && !h.Active2pInstalled());
         CHECK(countAllPatched(g, h) == co::CoopHooks::kStandbySlotCount);
+        CHECK(g.M.W(g.SeSub4 + co::kSeSub4VoiceFn) == b.MarioVoiceFn);
+        CHECK(g.M.W(g.SeSub40 + co::kSeSub40VoiceTbl) == b.MarioVoiceTbl);
+        CHECK(g.M.W(g.SeSub20 + co::kSeSub20VoiceTbl) == b.MarioVoiceTbl);
         CHECK(!h.HudSnapshot().CamValid && h.State() == co::P2State::Hidden && Clean(g));
         for (uint32_t s : hotActive2pSlots) {
             CHECK(!h.HandlesPc(g.M.W(s)));
         }
+    }
+    // 6. Standby Luigi-P1 (Mario-P2) also restores SeSystem back to P1 Luigi immediately after V3.
+    {
+        co::HookConfig cfg = ModelConfig();
+        Guest g(b);
+        g.M.S(g.Save + co::kSaveLuigiFlag, 1U);
+        g.M.S(g.SeSub4 + co::kSeSub4VoiceFn, b.LuigiVoiceFn);
+        g.M.S(g.SeSub40 + co::kSeSub40VoiceTbl, b.LuigiVoiceTbl);
+        g.M.S(g.SeSub20 + co::kSeSub20VoiceTbl, b.LuigiVoiceTbl);
+        co::CoopHooks h{cfg};
+        g.H = &h;
+        PortFeed feed;
+        feed.Next = {0U, 0.0F, 0.0F, false, false, false};
+        h.SetPort1(feed.Next);
+        h.SetPort1Source(&PortFeed::Get, &feed);
+        CHECK(h.Install(g.M) && !h.Active2pInstalled());
+        g.CreateCourse();
+        CHECK(g.M.W(g.SeSub4 + co::kSeSub4VoiceFn) == b.LuigiVoiceFn);
+        CHECK(g.M.W(g.SeSub40 + co::kSeSub40VoiceTbl) == b.LuigiVoiceTbl);
+        CHECK(g.M.W(g.SeSub20 + co::kSeSub20VoiceTbl) == b.LuigiVoiceTbl);
+        g.Frames(10);
+        CHECK(!h.Active2pInstalled() && h.State() == co::P2State::Hidden && Clean(g));
     }
 }
 

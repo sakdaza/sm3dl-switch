@@ -1459,6 +1459,7 @@ class CoopHooks {
         mActive2pInstalled = false;
         mCamValid = false;
         mHudSnapFromV6Frame = 0xFFFFFFFFU;
+        RestoreVoiceSlotsFor(m, mSeSystem, mP1Luigi);
     }
 
     template <typename Memory>
@@ -3791,13 +3792,13 @@ class CoopHooks {
     }
 
     template <typename Memory>
-    bool ResolveVoiceSlots(Memory& m, uint32_t* fnAddr, uint32_t* tbl1Addr,
-                           uint32_t* tbl2Addr) noexcept {
-        if (!IsAlignedPtr(mSeSystem) || mBuild == nullptr || mBuild->MarioVoiceFn == 0U ||
+    bool ResolveVoiceSlotsFor(Memory& m, uint32_t seSystem, uint32_t* fnAddr, uint32_t* tbl1Addr,
+                              uint32_t* tbl2Addr) noexcept {
+        if (!IsAlignedPtr(seSystem) || mBuild == nullptr || mBuild->MarioVoiceFn == 0U ||
             mBuild->LuigiVoiceFn == 0U || mBuild->MarioVoiceTbl == 0U || mBuild->LuigiVoiceTbl == 0U) {
             return false;
         }
-        if (mCachedVoiceSeSystem == mSeSystem && mCachedVoiceFnAddr != 0U) {
+        if (mCachedVoiceSeSystem == seSystem && mCachedVoiceFnAddr != 0U) {
             *fnAddr = mCachedVoiceFnAddr;
             *tbl1Addr = mCachedVoiceTbl1Addr;
             *tbl2Addr = mCachedVoiceTbl2Addr;
@@ -3806,9 +3807,9 @@ class CoopHooks {
         uint32_t sub4 = 0U;
         uint32_t sub40 = 0U;
         uint32_t sub20 = 0U;
-        if (!Read(m, mSeSystem + kSeSystemSub4, &sub4) || !IsAlignedPtr(sub4) ||
-            !Read(m, mSeSystem + kSeSystemSub40, &sub40) || !IsAlignedPtr(sub40) ||
-            !Read(m, mSeSystem + kSeSystemSub20, &sub20) || !IsAlignedPtr(sub20)) {
+        if (!Read(m, seSystem + kSeSystemSub4, &sub4) || !IsAlignedPtr(sub4) ||
+            !Read(m, seSystem + kSeSystemSub40, &sub40) || !IsAlignedPtr(sub40) ||
+            !Read(m, seSystem + kSeSystemSub20, &sub20) || !IsAlignedPtr(sub20)) {
             return false;
         }
         const uint32_t fAddr = sub4 + kSeSub4VoiceFn;
@@ -3826,7 +3827,7 @@ class CoopHooks {
         if (!fnOk || !tbl1Ok || !tbl2Ok) {
             return false;
         }
-        mCachedVoiceSeSystem = mSeSystem;
+        mCachedVoiceSeSystem = seSystem;
         mCachedVoiceFnAddr = fAddr;
         mCachedVoiceTbl1Addr = t1Addr;
         mCachedVoiceTbl2Addr = t2Addr;
@@ -3834,6 +3835,30 @@ class CoopHooks {
         *tbl1Addr = t1Addr;
         *tbl2Addr = t2Addr;
         return true;
+    }
+
+    template <typename Memory>
+    bool ResolveVoiceSlots(Memory& m, uint32_t* fnAddr, uint32_t* tbl1Addr,
+                           uint32_t* tbl2Addr) noexcept {
+        return ResolveVoiceSlotsFor(m, mSeSystem, fnAddr, tbl1Addr, tbl2Addr);
+    }
+
+    // Restores SeSystem's global Mario/Luigi voice dispatch pointers back to P1's
+    // character after PlayerActor::init(mP2) runs with kSaveLuigiFlag flipped to P2
+    // (critical in Standby mode where EnterScope is bypassed and P1 runs unhooked).
+    template <typename Memory>
+    void RestoreVoiceSlotsFor(Memory& m, uint32_t seSystem, bool wantLuigi) noexcept {
+        uint32_t fnAddr = 0U;
+        uint32_t tbl1Addr = 0U;
+        uint32_t tbl2Addr = 0U;
+        if (!ResolveVoiceSlotsFor(m, seSystem, &fnAddr, &tbl1Addr, &tbl2Addr)) {
+            return;
+        }
+        const uint32_t wantFn = wantLuigi ? mBuild->LuigiVoiceFn : mBuild->MarioVoiceFn;
+        const uint32_t wantTbl = wantLuigi ? mBuild->LuigiVoiceTbl : mBuild->MarioVoiceTbl;
+        (void)m.Write32(fnAddr, wantFn);
+        (void)m.Write32(tbl1Addr, wantTbl);
+        (void)m.Write32(tbl2Addr, wantTbl);
     }
 
     template <typename Memory>
@@ -4628,6 +4653,9 @@ class CoopHooks {
                 mP2Luigi = mV3Luigi;
                 mSaveFile = mV3Save;
                 mSeSystem = mV3SeSystem;
+                if (mP1Luigi != mP2Luigi) {
+                    RestoreVoiceSlotsFor(m, mSeSystem, mP1Luigi);
+                }
                 mNeedsInitialOffset = true;
                 mCourseIntroHudSteps = mConfig.CourseIntroHudDelaySteps;
                 ++mStats.ShadowCreated;
@@ -4680,6 +4708,9 @@ class CoopHooks {
 
     template <typename Memory>
     uint32_t CompleteV3Hide(uint32_t* r, Memory& m) noexcept {
+        if (mP1Luigi != mP2Luigi) {
+            RestoreVoiceSlotsFor(m, mSeSystem, mP1Luigi);
+        }
         mP2State = P2State::Hidden;
         mStepCacheFrame = 0xFFFFFFFFU;
         mMirrorDirty = true;
@@ -4705,6 +4736,9 @@ class CoopHooks {
     template <typename Memory>
     uint32_t AbortV3(uint32_t* r, Memory& m) noexcept {
         RestoreSaveFlag(m);
+        if (mV3Luigi != mV3P1Luigi) {
+            RestoreVoiceSlotsFor(m, mV3SeSystem != 0U ? mV3SeSystem : mSeSystem, mV3P1Luigi);
+        }
         ++mStats.ChainFaults;
         return mV3.Finish(r, false);
     }
@@ -6766,6 +6800,9 @@ class CoopHooks {
     template <typename Memory>
     uint32_t AbortMapV3(uint32_t* r, Memory& m) noexcept {
         RestoreMapSaveFlag(m);
+        if (mSeSystem != 0U) {
+            RestoreVoiceSlotsFor(m, mSeSystem, mMapV3P1Luigi);
+        }
         ++mStats.ChainFaults;
         return mMapV3.Finish(r, false);
     }
@@ -6897,6 +6934,9 @@ class CoopHooks {
                 mMapCategoryAdded = mMapV3CategoryAdded;
                 mP1Luigi = mMapV3P1Luigi;
                 mP2Luigi = mMapV3P2Luigi;
+                if (mSeSystem != 0U) {
+                    RestoreVoiceSlotsFor(m, mSeSystem, mP1Luigi);
+                }
                 mMapDirX = 1.0F;
                 mMapHaveLastP1X = false;
                 mMapSpecialHidden = false;
